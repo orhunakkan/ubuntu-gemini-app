@@ -14,6 +14,7 @@ from ubuntu_gemini_app.safety.gate import RiskTier
 from ubuntu_gemini_app.tools.apps import (
     AppIndexer,
     AppLauncherPlugin,
+    RunningProcess,
     build_launch_argv,
     parse_desktop_file,
 )
@@ -114,6 +115,82 @@ def test_real_user_webtoapp_desktop_files_indexed() -> None:
     if not web_apps:
         pytest.skip("No WebToApp .desktop entries installed on this machine")
     assert all(a.web_to_app_slug or a.web_to_app_url for a in web_apps)
+
+
+async def test_list_running_close_app_and_close_all_apps_safety_gated(tmp_path: Path) -> None:
+    (tmp_path / "code.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Visual Studio Code\nExec=/usr/share/code/code %F\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "google-chrome.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=/usr/bin/google-chrome-stable %U\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "io.github.orhunakkan.WebToApp.colab.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Colab\n"
+        "Exec=web-to-app run colab\nX-WebToApp-URL=https://colab.research.google.com/\n",
+        encoding="utf-8",
+    )
+
+    fake_procs = [
+        RunningProcess(100, 1, "gnome-shell", "/usr/bin/gnome-shell"),
+        RunningProcess(101, 1, "ubuntu-gemini-a", "/path/ubuntu-gemini-app run"),
+        RunningProcess(102, 101, "python3", "/usr/bin/python3 /path/gtk4_pill.py /tmp/a.sock"),
+        RunningProcess(200, 1, "code", "/usr/share/code/code"),
+        RunningProcess(201, 200, "code", "/usr/share/code/code --type=renderer"),
+        RunningProcess(300, 1, "chrome", "/opt/google/chrome/chrome"),
+        RunningProcess(301, 300, "chrome", "/opt/google/chrome/chrome --type=gpu-process"),
+        RunningProcess(
+            400,
+            1,
+            "chrome",
+            "/opt/google/chrome/chrome --app=https://colab.research.google.com/ --user-data-dir=/home/user/.local/share/web-to-app/apps/colab/chrome",
+        ),
+    ]
+
+    terminated: list[int] = []
+    indexer = AppIndexer(
+        search_dirs=[tmp_path],
+        launcher=lambda argv: 1,
+        process_lister=lambda: fake_procs,
+        terminator=lambda pid: (terminated.append(pid) or True),
+    )
+
+    reg = ToolRegistry()
+    reg.register_plugin(AppLauncherPlugin(indexer))
+
+    # list_running_apps runs immediately and only returns root GUI apps
+    running = await reg.dispatch("list_running_apps", {})
+    assert running["count"] == 3
+    by_name = {a["name"]: a["pids"] for a in running["apps"]}
+    assert by_name == {
+        "Visual Studio Code": [200],
+        "Google Chrome": [300],
+        "Colab": [400],
+    }
+
+    # close_app MUST ask confirmation once before closing
+    staged = await reg.dispatch("close_app", {"name": "Google Colab"})
+    assert staged["status"] == "confirmation_required"
+    assert "saved" in staged["summary"].lower()
+    assert terminated == []
+
+    # After verbal confirmation, closes ONLY Colab PID 400 (NOT main Chrome 300!)
+    confirmed = await reg.dispatch("confirm_pending_action", {"token": staged["token"]})
+    assert confirmed["status"] == "executed"
+    assert confirmed["result"]["closed_pids"] == [400]
+    assert terminated == [400]
+
+    # close_all_apps MUST ask confirmation once and respect `exclude`
+    terminated.clear()
+    staged_all = await reg.dispatch("close_all_apps", {"exclude": ["Google Chrome"]})
+    assert staged_all["status"] == "confirmation_required"
+    assert terminated == []
+
+    confirmed_all = await reg.dispatch("confirm_pending_action", {"token": staged_all["token"]})
+    assert confirmed_all["status"] == "executed"
+    assert set(terminated) == {200, 400}  # Chrome 300 excluded, protected PIDs 100-102 untouched!
+    assert "Google Chrome" in confirmed_all["result"]["skipped_apps"]
 
 
 # ---------------------------------------------------------------------------
