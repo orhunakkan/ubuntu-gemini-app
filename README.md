@@ -7,7 +7,7 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 - **Direct Real-Time Voice (`gemini-4-live` over `v1beta`):** Streams 16 kHz PCM audio in and 24 kHz PCM audio out over a single WebSocket—no slow STT → LLM → TTS waterfall.
 - **Zero-Cost Idle Standby:** Runs an offline **openWakeWord** ONNX model (`hey_jarvis` by default) locally; the Gemini Live WebSocket opens only when triggered and auto-sleeps after inactivity or *"goodbye"*.
 - **Speaker Echo Protection:** Pairs PipeWire WebRTC acoustic echo cancellation (`libpipewire-module-echo-cancel`) with a playback-aware RMS barge-in gate so speakers don't self-interrupt Gemini.
-- **Minimal GTK4 Status Pill & Unix IPC:** Floating status indicator (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`) with `Talk` / `Mute` / `Stop` controls and a GNOME global shortcut trigger.
+- **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Mute`, `Stop`, `Restart`), and an optional floating GTK4 pill (`UI_MODE=pill`).
 - **54 Built-In Tools Across 4 Layers:**
   - **App Launcher:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching.
   - **Ubuntu System Controls:** Speaker volume/mute (`wpctl`), GNOME dark mode (`gsettings`), display brightness (GNOME D-Bus / `brightnessctl`), Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), MPRIS media playback (Spotify, Chrome/YouTube Music, VLC), and countdown timers (`notify-send`).
@@ -145,6 +145,7 @@ See [`.env.example`](.env.example) for the complete list:
 - `GEMINI_THINKING_LEVEL` — `minimal` (fast default), `low`, `medium`, or `high`.
 - `WAKE_WORD_MODEL` — Default `hey_jarvis` (or path to a custom `.onnx` model).
 - `ECHO_PROTECTION` — `auto` (PipeWire AEC + RMS barge-in gate for speakers), `half_duplex` (strict mic mute while speaking), or `off` (full-duplex for headphones).
+- `UI_MODE` — `topbar` (Ubuntu Top Bar indicator, default, no Dock window) or `pill` (floating GTK4 pill).
 - `ALLOWED_DIRS` — Colon-separated directories accessible to file tools (default `~/Documents:~/Downloads:~/Desktop`).
 
 ## Running Tests

@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     # IPC & UI
     ipc_socket_path: Path = Field(default_factory=_default_ipc_socket, alias="IPC_SOCKET_PATH")
     enable_ui: bool = Field(default=True, alias="ENABLE_UI")
+    ui_mode: Literal["topbar", "pill"] = Field(default="topbar", alias="UI_MODE")
 
     # Google Workspace OAuth2 (Slice 3)
     google_oauth_client_path: Path = Field(

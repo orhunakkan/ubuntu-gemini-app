@@ -144,11 +144,17 @@ def send_ipc_command(
 
 
 class StatusIndicator:
-    """Manages the optional GTK4 floating status pill subprocess."""
+    """Manages the Top Bar StatusNotifierItem indicator (default) or optional GTK4 pill."""
 
-    def __init__(self, socket_path: Path, enabled: bool = True) -> None:
+    def __init__(
+        self,
+        socket_path: Path,
+        enabled: bool = True,
+        mode: str = "topbar",
+    ) -> None:
         self.socket_path = socket_path
         self.enabled = enabled
+        self.mode = mode
         self._proc: asyncio.subprocess.Process | None = None
 
     @staticmethod
@@ -160,20 +166,21 @@ class StatusIndicator:
             return
         system_python = shutil.which("python3", path="/usr/bin")
         if not system_python:
-            logger.info("System /usr/bin/python3 not found; skipping GTK4 pill.")
+            logger.info("System /usr/bin/python3 not found; skipping UI indicator.")
             return
-        pill_script = Path(__file__).with_name("gtk4_pill.py")
+        script_name = "gtk4_pill.py" if self.mode == "pill" else "topbar_indicator.py"
+        indicator_script = Path(__file__).with_name(script_name)
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 system_python,
-                str(pill_script),
+                str(indicator_script),
                 str(self.socket_path),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            logger.info("Started GTK4 status pill (pid=%s)", self._proc.pid)
+            logger.info("Started %s indicator (pid=%s)", self.mode, self._proc.pid)
         except Exception as exc:
-            logger.warning("Could not launch GTK4 status pill: %s", exc)
+            logger.warning("Could not launch %s indicator: %s", self.mode, exc)
             self._proc = None
 
     async def stop(self) -> None:

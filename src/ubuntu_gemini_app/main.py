@@ -91,7 +91,11 @@ class VoiceAgentDaemon:
         self._active_session: GeminiLiveSession | None = None
         self._audio: AudioIOStream | None = None
         self._ipc = IPCServer(settings.ipc_socket_path, self._handle_ipc_command)
-        self._indicator = StatusIndicator(settings.ipc_socket_path, enabled=settings.enable_ui)
+        self._indicator = StatusIndicator(
+            settings.ipc_socket_path,
+            enabled=settings.enable_ui,
+            mode=settings.ui_mode,
+        )
         self._registry = build_default_registry(settings)
         self._mcp_bridge = None
 

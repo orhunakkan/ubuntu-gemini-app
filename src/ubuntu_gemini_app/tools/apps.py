@@ -138,6 +138,7 @@ def _is_protected_process(proc: RunningProcess) -> bool:
             "ubuntu_gemini_app",
             "ubuntu-gemini-app",
             "gtk4_pill.py",
+            "topbar_indicator.py",
             "/usr/libexec/",
             "gsd-",
             "gvfs",
