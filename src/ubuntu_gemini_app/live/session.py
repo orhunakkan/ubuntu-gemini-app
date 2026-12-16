@@ -1,0 +1,509 @@
+"""Gemini 4 Live WebSocket session with bidirectional audio, barge-in, and async tool calling."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import re
+import time
+from typing import Any, Callable, Protocol
+
+from google import genai
+from google.genai import types
+
+from ubuntu_gemini_app.audio.chime import ChimeKind, synthesize_chime
+from ubuntu_gemini_app.audio.io_stream import frame_rms
+from ubuntu_gemini_app.config import Settings
+from ubuntu_gemini_app.live.prompt import build_system_prompt
+from ubuntu_gemini_app.safety.gate import RiskTier
+from ubuntu_gemini_app.state import AgentState, StatusEvent
+from ubuntu_gemini_app.tools.registry import ToolDefinition, ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+_GOODBYE_RE = re.compile(
+    r"\b(goodbye|bye\s+gemini|that'?s\s+all|go\s+to\s+sleep|stop\s+listening|end\s+session)\b",
+    re.IGNORECASE,
+)
+
+
+def _append_transcript(existing: str, chunk: str) -> str:
+    """Append an incremental transcription chunk without mashing words together."""
+    if not existing:
+        return chunk.strip()
+    if not chunk:
+        return existing
+    if chunk[0].isspace() or chunk[0] in ".,!?;:)'\"":
+        return (existing + chunk).strip()
+    return f"{existing} {chunk.strip()}"
+
+
+class AudioStreamLike(Protocol):
+    """Protocol implemented by AudioIOStream and test fakes."""
+
+    @property
+    def muted(self) -> bool: ...
+
+    def read_frames(self): ...
+
+    async def write_audio(self, pcm_24khz: bytes) -> None: ...
+
+    async def flush_playback(self) -> None: ...
+
+
+class GeminiLiveSession:
+    """Manages one active voice conversation with `gemini-4-live` over `v1beta` WebSocket."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        registry: ToolRegistry,
+        audio: AudioStreamLike | None = None,
+        *,
+        on_status: Callable[[StatusEvent], None] | None = None,
+        client_factory: Callable[[str], Any] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.settings = settings
+        self.registry = registry
+        self.audio = audio
+        self._on_status = on_status
+        self._client_factory = client_factory or self._default_client_factory
+        self._clock = clock
+
+        self._active = False
+        self._stop_event = asyncio.Event()
+        self._last_activity = self._clock()
+        self._resumption_handle: str | None = None
+        self._in_flight_tools: dict[str, asyncio.Task[None]] = {}
+        self._last_user_transcript = ""
+        self._last_model_transcript = ""
+        self._model_speaking_turn = False
+        self._current_state = AgentState.IDLE
+        self._goodbye_requested = False
+
+        # Ensure end_voice_session tool is always registered
+        if self.registry.get("end_voice_session") is None:
+            self.registry.register(
+                ToolDefinition(
+                    name="end_voice_session",
+                    description=(
+                        "End the current voice conversation and return to wake-word standby "
+                        "after the user says goodbye or asks to stop listening."
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "reason": {
+                                "type": "string",
+                                "description": "Brief reason for ending the session.",
+                            }
+                        },
+                    },
+                    handler=self._handle_end_session_tool,
+                    risk_tier=RiskTier.SAFE_MUTATE,
+                )
+            )
+
+    @staticmethod
+    def _default_client_factory(api_key: str) -> genai.Client:
+        # IMPORTANT: google-genai >= 3.0 defaults to v1; Live API requires v1beta.
+        return genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+
+    def _handle_end_session_tool(self, reason: str = "user_requested") -> dict[str, Any]:
+        self._goodbye_requested = True
+        return {"status": "ending_session", "reason": reason}
+
+    def build_live_config(self) -> types.LiveConnectConfig:
+        """Build a current google-genai >= 3.2.0 LiveConnectConfig for gemini-4-live."""
+        kwargs: dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "system_instruction": types.Content(
+                parts=[types.Part(text=build_system_prompt())]
+            ),
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+            "context_window_compression": types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
+            "session_resumption": types.SessionResumptionConfig(
+                handle=self._resumption_handle
+            ),
+        }
+
+        if self.settings.gemini_live_voice:
+            kwargs["speech_config"] = types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=self.settings.gemini_live_voice
+                    )
+                )
+            )
+
+        thinking_level = self.settings.gemini_thinking_level
+        if thinking_level and thinking_level != "minimal":
+            kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=thinking_level
+            )
+
+        genai_tools = self.registry.to_genai_tools()
+        if genai_tools:
+            kwargs["tools"] = genai_tools
+
+        if self.settings.echo_protection != "off":
+            kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                    prefix_padding_ms=200,
+                    silence_duration_ms=500,
+                )
+            )
+
+        return types.LiveConnectConfig(**kwargs)
+
+    def _emit_status(self, state: AgentState, detail: str = "") -> None:
+        self._current_state = state
+        if self._on_status is None:
+            return
+        pending = self.registry.safety_gate.list_pending()
+        active_pending = pending[-1] if pending else None
+        self._on_status(
+            StatusEvent(
+                state=state,
+                detail=detail,
+                transcript_user=self._last_user_transcript,
+                transcript_model=self._last_model_transcript,
+                pending_token=active_pending.token if active_pending else None,
+                pending_summary=active_pending.summary if active_pending else None,
+                muted=self.audio.muted if self.audio else False,
+            )
+        )
+
+    def _touch(self) -> None:
+        self._last_activity = self._clock()
+
+    def request_stop(self) -> None:
+        """Signal the active Live session to close cleanly."""
+        self._active = False
+        self._stop_event.set()
+
+    async def run(self, *, initial_text: str | None = None, play_chimes: bool = True) -> None:
+        """Connect to gemini-4-live and run until silence timeout, goodbye, or stop()."""
+        api_key = self.settings.ensure_api_key()
+        client = self._client_factory(api_key)
+
+        self._active = True
+        self._stop_event.clear()
+        self._goodbye_requested = False
+        self._last_user_transcript = ""
+        self._last_model_transcript = ""
+        self._touch()
+
+        if play_chimes and self.audio is not None:
+            await self.audio.write_audio(
+                synthesize_chime(ChimeKind.WAKE, self.settings.output_sample_rate)
+            )
+
+        self._emit_status(AgentState.LISTENING, "Connected to Gemini Live")
+
+        try:
+            while self._active and not self._stop_event.is_set():
+                should_reconnect = await self._run_connection(
+                    client, initial_text=initial_text
+                )
+                initial_text = None  # Only send initial prompt once
+                if not should_reconnect:
+                    break
+        except Exception as exc:
+            logger.exception("Gemini Live session error")
+            self._emit_status(AgentState.ERROR, str(exc))
+            if play_chimes and self.audio is not None:
+                await self.audio.write_audio(
+                    synthesize_chime(ChimeKind.ERROR, self.settings.output_sample_rate)
+                )
+            raise
+        finally:
+            self._active = False
+            await self._cancel_all_tools()
+            if play_chimes and self.audio is not None:
+                await self.audio.write_audio(
+                    synthesize_chime(ChimeKind.SLEEP, self.settings.output_sample_rate)
+                )
+            self._emit_status(AgentState.IDLE, "Standing by")
+
+    async def _run_connection(self, client: Any, *, initial_text: str | None) -> bool:
+        """Run a single WebSocket lifecycle. Returns True if GoAway requested reconnect."""
+        config = self.build_live_config()
+        reconnect_requested = False
+
+        async with client.aio.live.connect(
+            model=self.settings.gemini_live_model,
+            config=config,
+        ) as session:
+            if initial_text:
+                self._touch()
+                self._emit_status(AgentState.THINKING, initial_text)
+                await session.send_realtime_input(text=initial_text)
+
+            tasks: list[asyncio.Task[Any]] = []
+            receiver_task = asyncio.create_task(self._receive_loop(session))
+            watchdog_task = asyncio.create_task(self._inactivity_watchdog())
+            tasks.extend([receiver_task, watchdog_task])
+
+            if self.audio is not None:
+                mic_task = asyncio.create_task(self._mic_send_loop(session))
+                tasks.append(mic_task)
+
+            stop_waiter = asyncio.create_task(self._stop_event.wait())
+            tasks.append(stop_waiter)
+
+            try:
+                done, pending = await asyncio.wait(
+                    tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+                if receiver_task in done and not receiver_task.cancelled():
+                    exc = receiver_task.exception()
+                    if exc is not None:
+                        raise exc
+                    reconnect_requested = bool(receiver_task.result())
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                for task in tasks:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                with contextlib.suppress(Exception):
+                    await session.send_realtime_input(audio_stream_end=True)
+
+        return reconnect_requested and self._active and not self._stop_event.is_set()
+
+    async def _mic_send_loop(self, session: Any) -> None:
+        assert self.audio is not None
+        mime = f"audio/pcm;rate={self.settings.input_sample_rate}"
+        mode = self.settings.echo_protection
+        rms_threshold = float(self.settings.barge_in_rms_threshold)
+        tail = self.settings.playback_echo_tail_seconds
+        consecutive_loud = 0
+        barge_in_open = False
+
+        async for frame in self.audio.read_frames():
+            if not self._active or self._stop_event.is_set():
+                break
+            if self.audio.muted:
+                await asyncio.sleep(0.05)
+                continue
+
+            is_playing_fn = getattr(self.audio, "is_playing_output", None)
+            playing = bool(is_playing_fn(tail)) if callable(is_playing_fn) else False
+
+            out_frame = frame
+            if not playing:
+                consecutive_loud = 0
+                barge_in_open = False
+            elif mode == "half_duplex":
+                out_frame = b"\x00" * len(frame)
+            elif mode == "auto":
+                if not barge_in_open:
+                    if rms_threshold > 0 and frame_rms(frame) >= rms_threshold:
+                        consecutive_loud += 1
+                        if consecutive_loud >= 2:
+                            barge_in_open = True
+                        else:
+                            out_frame = b"\x00" * len(frame)
+                    else:
+                        consecutive_loud = 0
+                        out_frame = b"\x00" * len(frame)
+
+            await session.send_realtime_input(
+                audio=types.Blob(data=out_frame, mime_type=mime)
+            )
+
+    async def _receive_loop(self, session: Any) -> bool:
+        """Receive server messages across turns. Returns True if GoAway triggered."""
+        while self._active and not self._stop_event.is_set():
+            async for message in session.receive():
+                if not self._active or self._stop_event.is_set():
+                    return False
+
+                if getattr(message, "go_away", None):
+                    logger.info(
+                        "Received GoAway from Gemini Live (time_left=%s); reconnecting.",
+                        getattr(message.go_away, "time_left", None),
+                    )
+                    return True
+
+                resumption = getattr(message, "session_resumption_update", None)
+                if resumption and getattr(resumption, "resumable", False):
+                    if getattr(resumption, "new_handle", None):
+                        self._resumption_handle = resumption.new_handle
+
+                cancellation = getattr(message, "tool_call_cancellation", None)
+                if cancellation and getattr(cancellation, "ids", None):
+                    await self._cancel_tools(list(cancellation.ids))
+
+                tool_call = getattr(message, "tool_call", None)
+                if tool_call and getattr(tool_call, "function_calls", None):
+                    self._touch()
+                    self._emit_status(AgentState.THINKING, "Running tool...")
+                    for call in tool_call.function_calls:
+                        task = asyncio.create_task(self._execute_tool_call(session, call))
+                        self._in_flight_tools[call.id] = task
+
+                content = getattr(message, "server_content", None)
+                if content is not None:
+                    await self._handle_server_content(content)
+
+                if not self._active or self._stop_event.is_set():
+                    return False
+
+            # If receive() iterator finished naturally without stop, brief yield
+            await asyncio.sleep(0)
+        return False
+
+    async def _handle_server_content(self, content: Any) -> None:
+        # 1. Instant barge-in flush on interruption
+        if getattr(content, "interrupted", None) is True:
+            self._touch()
+            if self.audio is not None:
+                await self.audio.flush_playback()
+            self._emit_status(AgentState.LISTENING, "Interrupted — listening")
+
+        # 2. Input / Output transcriptions (streamed incrementally in chunks)
+        in_tx = getattr(content, "input_transcription", None)
+        if in_tx and getattr(in_tx, "text", None):
+            self._touch()
+            if self._model_speaking_turn:
+                self._last_user_transcript = ""
+                self._model_speaking_turn = False
+            self._last_user_transcript = _append_transcript(
+                self._last_user_transcript, in_tx.text
+            )
+            if _GOODBYE_RE.search(self._last_user_transcript):
+                self._goodbye_requested = True
+            self._emit_status(self._current_state, self._last_user_transcript)
+
+        out_tx = getattr(content, "output_transcription", None)
+        if out_tx and getattr(out_tx, "text", None):
+            self._touch()
+            if not self._model_speaking_turn:
+                self._last_model_transcript = ""
+                self._model_speaking_turn = True
+            self._last_model_transcript = _append_transcript(
+                self._last_model_transcript, out_tx.text
+            )
+            self._emit_status(AgentState.SPEAKING, self._last_model_transcript)
+
+        # 3. Process ALL parts in model_turn (audio chunks may share turn with other parts)
+        model_turn = getattr(content, "model_turn", None)
+        if model_turn and getattr(model_turn, "parts", None):
+            for part in model_turn.parts:
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    self._touch()
+                    if self._current_state != AgentState.SPEAKING:
+                        self._emit_status(AgentState.SPEAKING, self._last_model_transcript)
+                    if self.audio is not None:
+                        await self.audio.write_audio(inline.data)
+
+        # 4. Turn / interaction lifecycle tracking
+        interaction_status = getattr(content, "interaction_status", None)
+        turn_complete = getattr(content, "turn_complete", None)
+
+        is_idle = False
+        if interaction_status is not None:
+            status_str = (
+                interaction_status.name
+                if hasattr(interaction_status, "name")
+                else str(interaction_status)
+            )
+            if status_str == "IN_PROGRESS":
+                self._touch()
+                if self._current_state == AgentState.LISTENING:
+                    self._emit_status(AgentState.THINKING, "Thinking...")
+            elif status_str == "IDLE":
+                is_idle = True
+        elif turn_complete is True:
+            is_idle = True
+
+        if is_idle:
+            self._touch()
+            self._model_speaking_turn = False
+            if self._goodbye_requested:
+                # Allow short drain for final goodbye audio
+                await asyncio.sleep(0.35)
+                self.request_stop()
+                return
+            if self._in_flight_tools:
+                self._emit_status(AgentState.THINKING, "Running tool...")
+            elif self.registry.safety_gate.list_pending():
+                pending = self.registry.safety_gate.list_pending()[-1]
+                self._emit_status(AgentState.CONFIRMING, pending.summary)
+            else:
+                self._emit_status(AgentState.LISTENING, "Listening")
+
+    async def _execute_tool_call(self, session: Any, call: Any) -> None:
+        call_id = call.id
+        call_name = call.name
+        call_args = dict(call.args or {})
+        try:
+            result = await self.registry.dispatch(call_name, call_args)
+            if result.get("status") == "confirmation_required":
+                if self.audio is not None:
+                    await self.audio.write_audio(
+                        synthesize_chime(ChimeKind.CONFIRM, self.settings.output_sample_rate)
+                    )
+                self._emit_status(
+                    AgentState.CONFIRMING,
+                    str(result.get("summary", "Awaiting confirmation")),
+                )
+            response = types.FunctionResponse(
+                id=call_id,
+                name=call_name,
+                response=result,
+            )
+            await session.send_tool_response(function_responses=[response])
+            self._touch()
+        except asyncio.CancelledError:
+            logger.info("Tool call %s (%s) cancelled by server.", call_name, call_id)
+            raise
+        except Exception as exc:
+            logger.exception("Failed sending tool response for %s", call_name)
+            with contextlib.suppress(Exception):
+                await session.send_tool_response(
+                    function_responses=[
+                        types.FunctionResponse(
+                            id=call_id,
+                            name=call_name,
+                            response={"status": "error", "error": str(exc)},
+                        )
+                    ]
+                )
+        finally:
+            self._in_flight_tools.pop(call_id, None)
+
+    async def _cancel_tools(self, ids: list[str]) -> None:
+        for call_id in ids:
+            task = self._in_flight_tools.pop(call_id, None)
+            if task and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    async def _cancel_all_tools(self) -> None:
+        await self._cancel_tools(list(self._in_flight_tools.keys()))
+
+    async def _inactivity_watchdog(self) -> None:
+        timeout = self.settings.inactivity_timeout_seconds
+        while self._active and not self._stop_event.is_set():
+            await asyncio.sleep(0.25)
+            is_playing_fn = getattr(self.audio, "is_playing_output", None) if self.audio else None
+            if self._in_flight_tools or (callable(is_playing_fn) and is_playing_fn(0.5)):
+                self._touch()
+                continue
+            elapsed = self._clock() - self._last_activity
+            if elapsed >= timeout:
+                logger.info("Session idle for %.1fs; returning to wake-word mode.", elapsed)
+                self.request_stop()
+                return

@@ -1,0 +1,411 @@
+"""Main daemon entrypoint and CLI for ubuntu-gemini-app."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import logging
+import signal
+import sys
+from typing import Any
+
+from ubuntu_gemini_app.audio.io_stream import (
+    AudioIOStream,
+    check_pipewire_aec,
+    configure_pipewire_aec,
+)
+from ubuntu_gemini_app.audio.wake_word import WakeWordDetector
+from ubuntu_gemini_app.config import Settings, load_settings
+from ubuntu_gemini_app.live.session import GeminiLiveSession
+from ubuntu_gemini_app.safety.gate import SafetyGate
+from ubuntu_gemini_app.state import AgentState, StatusEvent
+from ubuntu_gemini_app.tools.registry import ToolRegistry
+from ubuntu_gemini_app.ui.indicator import IPCServer, StatusIndicator, send_ipc_command
+
+logger = logging.getLogger(__name__)
+
+
+def build_default_registry(settings: Settings, on_pending_changed=None) -> ToolRegistry:
+    """Create the ToolRegistry with SafetyGate and all available tool plugins."""
+    gate = SafetyGate(
+        ttl_seconds=settings.confirmation_ttl_seconds,
+        on_pending_changed=on_pending_changed,
+    )
+    registry = ToolRegistry(safety_gate=gate)
+
+    # Register optional Slice 2-4 plugins if modules are present
+    try:
+        from ubuntu_gemini_app.tools.apps import AppLauncherPlugin
+
+        registry.register_plugin(AppLauncherPlugin())
+    except ImportError:
+        pass
+
+    try:
+        from ubuntu_gemini_app.tools.system import UbuntuSystemPlugin
+
+        registry.register_plugin(UbuntuSystemPlugin())
+    except ImportError:
+        pass
+
+    try:
+        from ubuntu_gemini_app.tools.files import LocalFilesPlugin
+
+        registry.register_plugin(LocalFilesPlugin(allowed_dirs=settings.allowed_dir_paths))
+    except ImportError:
+        pass
+
+    try:
+        from ubuntu_gemini_app.tools.workspace import GoogleWorkspacePlugin
+
+        registry.register_plugin(GoogleWorkspacePlugin(settings=settings))
+    except ImportError:
+        pass
+
+    try:
+        from ubuntu_gemini_app.tools.browser import BrowserControlPlugin
+
+        registry.register_plugin(BrowserControlPlugin(settings=settings))
+    except ImportError:
+        pass
+
+    try:
+        from ubuntu_gemini_app.tools.native import register_native_plugins
+
+        register_native_plugins(registry, settings=settings)
+    except ImportError:
+        pass
+
+    return registry
+
+
+class VoiceAgentDaemon:
+    """Runs always-listening local wake word + IPC hotkey trigger + Gemini Live session."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
+        self._active_session: GeminiLiveSession | None = None
+        self._audio: AudioIOStream | None = None
+        self._ipc = IPCServer(settings.ipc_socket_path, self._handle_ipc_command)
+        self._indicator = StatusIndicator(settings.ipc_socket_path, enabled=settings.enable_ui)
+        self._registry = build_default_registry(settings)
+        self._mcp_bridge = None
+
+    def _on_status(self, event: StatusEvent) -> None:
+        logger.info("[%s] %s", event.state.value, event.detail)
+        self._ipc.publish_status(event)
+
+    async def _handle_ipc_command(self, cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if cmd == "trigger":
+            self._wake_event.set()
+            return {"ok": True, "action": "triggered"}
+        if cmd == "stop":
+            if self._active_session is not None:
+                self._active_session.request_stop()
+            return {"ok": True, "action": "stopped_session"}
+        if cmd == "mute":
+            if self._audio is not None:
+                self._audio.set_muted(True)
+            self._on_status(StatusEvent(state=AgentState.MUTED, detail="Microphone muted", muted=True))
+            return {"ok": True, "muted": True}
+        if cmd == "unmute":
+            if self._audio is not None:
+                self._audio.set_muted(False)
+            self._on_status(StatusEvent(state=AgentState.LISTENING, detail="Microphone unmuted", muted=False))
+            return {"ok": True, "muted": False}
+        if cmd == "toggle_mute":
+            new_muted = not (self._audio.muted if self._audio else False)
+            if self._audio is not None:
+                self._audio.set_muted(new_muted)
+            state = AgentState.MUTED if new_muted else (
+                AgentState.LISTENING if self._active_session else AgentState.IDLE
+            )
+            self._on_status(
+                StatusEvent(
+                    state=state,
+                    detail="Microphone muted" if new_muted else "Microphone active",
+                    muted=new_muted,
+                )
+            )
+            return {"ok": True, "muted": new_muted}
+        if cmd == "shutdown":
+            self.request_shutdown()
+            return {"ok": True, "action": "shutting_down"}
+        return {"ok": False, "error": f"Unknown command: {cmd}"}
+
+    def request_shutdown(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._active_session is not None:
+            self._active_session.request_stop()
+
+    async def run(self, *, enable_wake_word: bool = True) -> None:
+        self.settings.ensure_api_key()
+        await self._ipc.start()
+        await self._indicator.start()
+
+        try:
+            from ubuntu_gemini_app.tools.native.mcp_bridge import MCPBridgeManager
+
+            self._mcp_bridge = MCPBridgeManager(self.settings.mcp_config_path)
+            mcp_tools = await self._mcp_bridge.connect_and_register(self._registry)
+            if mcp_tools:
+                logger.info("Registered %d MCP tools: %s", len(mcp_tools), ", ".join(mcp_tools))
+        except Exception as exc:
+            logger.warning("MCP bridge skipped: %s", exc)
+
+        self._audio = AudioIOStream(
+            backend=self.settings.audio_backend,
+            input_sample_rate=self.settings.input_sample_rate,
+            output_sample_rate=self.settings.output_sample_rate,
+            frame_ms=self.settings.frame_ms,
+        )
+        await self._audio.start()
+
+        detector: WakeWordDetector | None = None
+        if enable_wake_word:
+            detector = WakeWordDetector(
+                self.settings.wake_word_model,
+                threshold=self.settings.wake_word_threshold,
+                cooldown_seconds=self.settings.wake_word_cooldown_seconds,
+            )
+            detector.load()
+
+        self._on_status(
+            StatusEvent(
+                state=AgentState.IDLE,
+                detail=(
+                    f"Say '{self.settings.wake_word_model}' or press hotkey"
+                    if enable_wake_word
+                    else "Waiting for hotkey trigger"
+                ),
+            )
+        )
+
+        try:
+            while not self._stop_event.is_set():
+                await self._wait_for_wake(detector)
+                if self._stop_event.is_set():
+                    break
+                self._wake_event.clear()
+
+                session = GeminiLiveSession(
+                    self.settings,
+                    self._registry,
+                    self._audio,
+                    on_status=self._on_status,
+                )
+                self._active_session = session
+                try:
+                    await session.run()
+                except Exception as exc:
+                    logger.error("Live session ended with error: %s", exc)
+                    await asyncio.sleep(1.0)
+                finally:
+                    self._active_session = None
+                    if detector is not None:
+                        detector.reset()
+        finally:
+            if self._mcp_bridge is not None:
+                with contextlib.suppress(Exception):
+                    await self._mcp_bridge.close()
+            await self._audio.stop()
+            await self._indicator.stop()
+            await self._ipc.stop()
+
+    async def _wait_for_wake(self, detector: WakeWordDetector | None) -> None:
+        """Listen locally at zero API cost until wake word or IPC trigger fires."""
+        if detector is None or self._audio is None:
+            await self._wake_event.wait()
+            return
+
+        async def scan_mic() -> None:
+            assert self._audio is not None
+            async for frame in self._audio.read_frames():
+                if self._stop_event.is_set() or self._wake_event.is_set():
+                    return
+                detection = detector.process_frame(frame)
+                if detection is not None:
+                    logger.info(
+                        "Wake word detected: %s (score=%.2f)",
+                        detection.model_name,
+                        detection.score,
+                    )
+                    self._wake_event.set()
+                    return
+
+        mic_task = asyncio.create_task(scan_mic())
+        wake_task = asyncio.create_task(self._wake_event.wait())
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            await asyncio.wait(
+                [mic_task, wake_task, stop_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for t in (mic_task, wake_task, stop_task):
+                if not t.done():
+                    t.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+
+
+def _cmd_check(settings: Settings) -> int:
+    print("=== Ubuntu Gemini Voice Agent Environment Check ===")
+    try:
+        settings.ensure_api_key()
+        print("[OK] GEMINI_API_KEY configured")
+    except RuntimeError as exc:
+        print(f"[MISSING] {exc}")
+
+    aec = check_pipewire_aec()
+    print(f"[{'OK' if aec.aec_active else 'INFO'}] PipeWire AEC: {aec.recommendation}")
+    print(f"[INFO] Live model: {settings.gemini_live_model} (voice={settings.gemini_live_voice})")
+    print(f"[INFO] Wake word: {settings.wake_word_model} (threshold={settings.wake_word_threshold})")
+    print(f"[INFO] IPC socket: {settings.ipc_socket_path}")
+    print(f"[INFO] Allowed file dirs: {[str(p) for p in settings.allowed_dir_paths]}")
+    reg = build_default_registry(settings)
+    print(f"[OK] Registered tools ({len(reg.list_names())}): {', '.join(reg.list_names())}")
+    try:
+        from ubuntu_gemini_app.tools.workspace import WorkspaceAuthManager
+
+        ws_status = WorkspaceAuthManager(settings).status()
+        print(
+            f"[{'OK' if ws_status['token_present'] else 'INFO'}] Google Workspace OAuth: "
+            f"client_json={ws_status['client_json_exists']}, signed_in={ws_status['token_present']}"
+        )
+    except ImportError:
+        pass
+    return 0
+
+
+def _cmd_auth_google(settings: Settings) -> int:
+    from ubuntu_gemini_app.tools.workspace import WorkspaceAuthError, WorkspaceAuthManager
+
+    mgr = WorkspaceAuthManager(settings)
+    try:
+        _creds, backend = mgr.authenticate_interactive()
+        print(f"Google Workspace OAuth succeeded! Refresh token stored via: {backend}")
+        return 0
+    except WorkspaceAuthError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+def _cmd_setup_aec() -> int:
+    path = configure_pipewire_aec()
+    print(f"Wrote PipeWire AEC configuration to: {path}")
+    print("Restart PipeWire to activate it:")
+    print("  systemctl --user restart pipewire pipewire-pulse")
+    return 0
+
+
+def _cmd_setup_hotkey() -> int:
+    from pathlib import Path
+
+    project_dir = Path(__file__).resolve().parents[2]
+    print("To bind a GNOME global keyboard shortcut:")
+    print("  1. Open Settings -> Keyboard -> View and Customize Shortcuts -> Custom Shortcuts")
+    print("  2. Add a shortcut with command:")
+    print(f"     uv run --project {project_dir} ubuntu-gemini-app trigger")
+    print("  3. Assign a convenient hotkey such as Super+G or Super+Space.")
+    return 0
+
+
+def cli(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(
+        prog="ubuntu-gemini-app",
+        description="Hands-free Gemini Live API voice agent for Ubuntu",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    run_p = sub.add_parser("run", help="Start the always-listening voice agent daemon")
+    run_p.add_argument("--no-wake-word", action="store_true", help="Trigger only via hotkey/IPC")
+    run_p.add_argument("--no-ui", action="store_true", help="Disable GTK4 floating pill")
+
+    sub.add_parser("trigger", help="Wake the running daemon (bind this to a GNOME hotkey)")
+    sub.add_parser("stop", help="Stop the currently active voice conversation")
+    sub.add_parser("mute", help="Mute the daemon microphone")
+    sub.add_parser("unmute", help="Unmute the daemon microphone")
+    sub.add_parser("status", help="Print current daemon status as JSON")
+    sub.add_parser("check", help="Check environment, PipeWire AEC, API key, and tools")
+    sub.add_parser("setup-aec", help="Write PipeWire user echo-cancellation config")
+    sub.add_parser("setup-hotkey", help="Print GNOME custom keyboard shortcut instructions")
+    sub.add_parser("auth-google", help="Sign in to Google Workspace via OAuth2 browser flow")
+
+    chat_p = sub.add_parser("chat", help="Run a single interactive Gemini Live session now")
+    chat_p.add_argument("--text", default=None, help="Optional initial text message to send")
+
+    args = parser.parse_args(argv)
+    settings = load_settings()
+    command = args.command or "run"
+
+    if command == "check":
+        return _cmd_check(settings)
+    if command == "setup-aec":
+        return _cmd_setup_aec()
+    if command == "setup-hotkey":
+        return _cmd_setup_hotkey()
+    if command == "auth-google":
+        return _cmd_auth_google(settings)
+    if command in ("trigger", "stop", "mute", "unmute", "status"):
+        try:
+            resp = send_ipc_command(settings.ipc_socket_path, command)
+            print(json.dumps(resp, indent=2))
+            return 0 if resp.get("ok") else 1
+        except OSError as exc:
+            print(f"Daemon is not running at {settings.ipc_socket_path}: {exc}", file=sys.stderr)
+            return 1
+
+    if command == "chat":
+        async def _run_chat() -> None:
+            audio = AudioIOStream(
+                backend=settings.audio_backend,
+                input_sample_rate=settings.input_sample_rate,
+                output_sample_rate=settings.output_sample_rate,
+                frame_ms=settings.frame_ms,
+            )
+            await audio.start()
+            reg = build_default_registry(settings)
+            session = GeminiLiveSession(
+                settings,
+                reg,
+                audio,
+                on_status=lambda ev: print(f"[{ev.state.value}] {ev.detail}"),
+            )
+            try:
+                await session.run(initial_text=args.text)
+            finally:
+                await audio.stop()
+
+        asyncio.run(_run_chat())
+        return 0
+
+    if command == "run":
+        if getattr(args, "no_ui", False):
+            settings.enable_ui = False
+        daemon = VoiceAgentDaemon(settings)
+
+        async def _run_daemon() -> None:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError):
+                    loop.add_signal_handler(sig, daemon.request_shutdown)
+            await daemon.run(enable_wake_word=not getattr(args, "no_wake_word", False))
+
+        asyncio.run(_run_daemon())
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

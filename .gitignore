@@ -1,0 +1,26 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*credentials*.json
+*client_secret*.json
+*token*.json
+google_oauth_client.json
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Runtime / local state
+*.sock
+chrome-profile/
+.local_state/

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ubuntu-gemini-app"
+version = "0.1.0"
+description = "Hands-free Gemini Live API voice agent for Ubuntu (GNOME / Wayland)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "google-api-python-client>=2.204.1",
+    "google-auth-oauthlib>=1.6.0",
+    "google-genai>=3.2.0",
+    "keyring>=25.7.0",
+    "mcp>=2.3.0",
+    "numpy>=1.26.0",
+    "onnxruntime>=1.19.0",
+    "openwakeword>=0.6.0",
+    "playwright>=1.66.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    "python-dotenv>=1.0.1",
+    "sounddevice>=0.5.0",
+]
+
+[project.scripts]
+ubuntu-gemini-app = "ubuntu_gemini_app.main:cli"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.7",
+]
+
+[tool.uv]
+exclude-dependencies = [
+    "tflite-runtime",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ubuntu_gemini_app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]

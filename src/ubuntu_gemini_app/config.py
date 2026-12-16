@@ -1,0 +1,150 @@
+"""Typed configuration and path policies for ubuntu-gemini-app."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_ipc_socket() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "ubuntu-gemini-app.sock"
+    return Path.home() / ".cache" / "ubuntu-gemini-app" / "agent.sock"
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables and .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Gemini API
+    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+    gemini_live_model: str = Field(default="gemini-4-live", alias="GEMINI_LIVE_MODEL")
+    gemini_live_voice: str = Field(default="Kore", alias="GEMINI_LIVE_VOICE")
+    gemini_thinking_level: Literal["minimal", "low", "medium", "high"] = Field(
+        default="minimal", alias="GEMINI_THINKING_LEVEL"
+    )
+    inactivity_timeout_seconds: float = Field(
+        default=25.0, alias="INACTIVITY_TIMEOUT_SECONDS", ge=5.0, le=115.0
+    )
+
+    # Wake word
+    wake_word_model: str = Field(default="hey_jarvis", alias="WAKE_WORD_MODEL")
+    wake_word_threshold: float = Field(default=0.5, alias="WAKE_WORD_THRESHOLD", ge=0.05, le=0.99)
+    wake_word_cooldown_seconds: float = Field(default=2.0, alias="WAKE_WORD_COOLDOWN_SECONDS")
+
+    # Audio I/O & echo protection
+    audio_backend: Literal["auto", "pipewire", "sounddevice"] = Field(
+        default="auto", alias="AUDIO_BACKEND"
+    )
+    # auto: PipeWire AEC + playback RMS barge-in gate (prevents speaker self-interruption)
+    # half_duplex: strictly mute mic while Gemini is speaking (100% echo-proof on loud speakers)
+    # off: raw full-duplex (best when wearing headphones)
+    echo_protection: Literal["auto", "half_duplex", "off"] = Field(
+        default="auto", alias="ECHO_PROTECTION"
+    )
+    barge_in_rms_threshold: int = Field(
+        default=1800, alias="BARGE_IN_RMS_THRESHOLD", ge=0, le=32767
+    )
+    playback_echo_tail_seconds: float = Field(
+        default=0.5, alias="PLAYBACK_ECHO_TAIL_SECONDS", ge=0.0, le=3.0
+    )
+    input_sample_rate: int = 16000
+    output_sample_rate: int = 24000
+    frame_ms: int = 80
+
+    # Local files policy (colon-separated)
+    allowed_dirs: str = Field(
+        default="~/Documents:~/Downloads:~/Desktop",
+        alias="ALLOWED_DIRS",
+    )
+
+    # Safety gate
+    confirmation_ttl_seconds: float = Field(default=60.0, alias="CONFIRMATION_TTL_SECONDS", ge=5.0)
+
+    # IPC & UI
+    ipc_socket_path: Path = Field(default_factory=_default_ipc_socket, alias="IPC_SOCKET_PATH")
+    enable_ui: bool = Field(default=True, alias="ENABLE_UI")
+
+    # Google Workspace OAuth2 (Slice 3)
+    google_oauth_client_path: Path = Field(
+        default=Path("~/.config/ubuntu-gemini-app/google_oauth_client.json"),
+        alias="GOOGLE_OAUTH_CLIENT_PATH",
+    )
+    google_oauth_token_path: Path = Field(
+        default=Path("~/.config/ubuntu-gemini-app/google_oauth_token.json"),
+        alias="GOOGLE_OAUTH_TOKEN_PATH",
+    )
+
+    # Browser / CDP (Slice 4)
+    chrome_profile_dir: Path = Field(
+        default=Path("~/.config/ubuntu-gemini-app/chrome-profile"),
+        alias="CHROME_PROFILE_DIR",
+    )
+    chrome_cdp_port: int = Field(default=9222, alias="CHROME_CDP_PORT")
+    cdp_url: str | None = Field(default=None, alias="CDP_URL")
+
+    # Optional MCP config (Slice 4)
+    mcp_config_path: Path = Field(
+        default=Path("~/.config/ubuntu-gemini-app/config.toml"),
+        alias="MCP_CONFIG_PATH",
+    )
+
+    @field_validator(
+        "ipc_socket_path",
+        "google_oauth_client_path",
+        "google_oauth_token_path",
+        "chrome_profile_dir",
+        "mcp_config_path",
+        mode="before",
+    )
+    @classmethod
+    def _expand_path(cls, value: str | Path) -> Path:
+        return Path(str(value)).expanduser()
+
+    @property
+    def allowed_dir_paths(self) -> list[Path]:
+        paths: list[Path] = []
+        for raw in self.allowed_dirs.split(":"):
+            cleaned = raw.strip()
+            if cleaned:
+                paths.append(Path(cleaned).expanduser().resolve())
+        return paths
+
+    @property
+    def frame_samples(self) -> int:
+        return int(self.input_sample_rate * self.frame_ms / 1000)
+
+    @property
+    def frame_bytes(self) -> int:
+        # 16-bit mono PCM -> 2 bytes per sample
+        return self.frame_samples * 2
+
+    def ensure_api_key(self) -> str:
+        """Return the configured Gemini API key or raise an actionable error."""
+        key = (self.gemini_api_key or "").strip()
+        if not key or key == "your_gemini_api_key_here":
+            raise RuntimeError(
+                "GEMINI_API_KEY is missing. Copy .env.example to .env and set "
+                "GEMINI_API_KEY=<your key> (or export GEMINI_API_KEY in your shell)."
+            )
+        return key
+
+
+def load_settings(env_file: str | Path | None = None) -> Settings:
+    """Load settings from .env (if present) and process environment."""
+    if env_file is not None:
+        load_dotenv(env_file, override=False)
+        return Settings(_env_file=env_file)
+    load_dotenv(override=False)
+    return Settings()

@@ -1,0 +1,156 @@
+# Ubuntu Gemini Voice Agent (`ubuntu-gemini-app`)
+
+A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the **Gemini Live API (`gemini-4-live`)**. Say *"Hey Jarvis"* (or press a GNOME hotkey) to talk naturally with Gemini, interrupt mid-sentence, control your PC, launch native and web apps, manage Google Workspace, and automate web pages—with built-in spoken confirmation guardrails before any high-impact action runs.
+
+## Highlights
+
+- **Direct Real-Time Voice (`gemini-4-live` over `v1beta`):** Streams 16 kHz PCM audio in and 24 kHz PCM audio out over a single WebSocket—no slow STT → LLM → TTS waterfall.
+- **Zero-Cost Idle Standby:** Runs an offline **openWakeWord** ONNX model (`hey_jarvis` by default) locally; the Gemini Live WebSocket opens only when triggered and auto-sleeps after inactivity or *"goodbye"*.
+- **Speaker Echo Protection:** Pairs PipeWire WebRTC acoustic echo cancellation (`libpipewire-module-echo-cancel`) with a playback-aware RMS barge-in gate so speakers don't self-interrupt Gemini.
+- **Minimal GTK4 Status Pill & Unix IPC:** Floating status indicator (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`) with `Talk` / `Mute` / `Stop` controls and a GNOME global shortcut trigger.
+- **54 Built-In Tools Across 4 Layers:**
+  - **App Launcher:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching.
+  - **Ubuntu System Controls:** Speaker volume/mute (`wpctl`), GNOME dark mode (`gsettings`), display brightness (GNOME D-Bus / `brightnessctl`), Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), MPRIS media playback (Spotify, Chrome/YouTube Music, VLC), and countdown timers (`notify-send`).
+  - **Scoped Local Files & Wayland Clipboard:** Search, read, write, move, and delete files strictly within configured directories (`~/Documents`, `~/Downloads`, `~/Desktop`), plus `wl-paste` / `wl-copy`.
+  - **Google Workspace (Optional OAuth2):** Gmail, Google Calendar, Google Drive, Google Docs, and Google Tasks with GNOME Keyring token storage.
+  - **Browser Automation (Playwright over CDP):** Launches an isolated persistent Chrome profile on demand (`~/.config/ubuntu-gemini-app/chrome-profile`) to read and interact with web apps without touching your daily browser or moving the mouse.
+  - **Pluggable Native Adapters & Optional MCP Bridge:** Includes a safety-gated shell runner, MPRIS media controls, GNOME utility shortcuts, and support for connecting local stdio MCP servers via `config.toml`.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Mic["Microphone (PipeWire)"] --> Wake["Offline Wake Word (openWakeWord ONNX)"]
+    Hotkey["GNOME Shortcut / IPC"] --> Daemon["VoiceAgentDaemon"]
+    Wake --> Daemon
+    Daemon --> UI["GTK4 Floating Pill"]
+    Daemon <--> Audio["Bidirectional PCM Stream + Echo Guard"]
+    Audio <--> Live["Gemini 4 Live WebSocket (v1beta)"]
+    Live <--> Gate["ToolRegistry & SafetyGate"]
+    Gate --> Apps["Desktop & WebToApp Launcher"]
+    Gate --> Sys["Ubuntu Controls (wpctl, nmcli, D-Bus, MPRIS)"]
+    Gate --> Files["Scoped Local Files & Wayland Clipboard"]
+    Gate --> GWS["Google Workspace (Gmail, Cal, Drive, Docs, Tasks)"]
+    Gate --> Browser["Chrome CDP / Playwright + Native & MCP Adapters"]
+```
+
+## Safety Model
+
+Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app/safety/gate.py`):
+
+| Tier | Behavior | Examples |
+| :--- | :--- | :--- |
+| `READ` | Runs immediately | Check volume, search files/emails, list calendar events, read-only shell commands (`ls`, `df`, `git status`) |
+| `SAFE_MUTATE` | Runs immediately | Open an app, adjust volume, toggle dark mode, create a Gmail draft, add a solo calendar event or task |
+| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `gmail_send`, `gmail_send_draft`, `delete_file`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`) |
+
+## Requirements
+
+- **OS:** Ubuntu with GNOME / Wayland and PipeWire (tested on Ubuntu 26.04.1 LTS / GNOME Shell 50.1)
+- **Tools:** [`uv`](https://docs.astral.sh/uv/) (manages Python 3.12 automatically), PipeWire/Pulse CLI (`parec`, `pacat`, `wpctl`), `nmcli`, `gsettings`, `wl-clipboard` (`wl-copy`, `wl-paste`)
+- **API Key:** A [Google Gemini API key](https://aistudio.google.com/apikey) (`GEMINI_API_KEY`)
+- **Optional:** Google Chrome (for CDP browser automation) and a Google Cloud Desktop OAuth client JSON (for Gmail/Calendar/Drive/Docs/Tasks)
+
+## Quick Start
+
+1. **Clone and install dependencies (Python 3.12 via `uv`):**
+   ```bash
+   git clone https://github.com/orhunakkan/ubuntu-gemini-app.git
+   cd ubuntu-gemini-app
+   uv sync --python 3.12
+   ```
+
+2. **Configure `.env`:**
+   ```bash
+   cp .env.example .env
+   ```
+   Edit `.env` and set your `GEMINI_API_KEY`.
+
+3. **Enable PipeWire Echo Cancellation (recommended if using speakers instead of headphones):**
+   ```bash
+   uv run ubuntu-gemini-app setup-aec
+   systemctl --user restart pipewire pipewire-pulse
+   ```
+
+4. **Check your environment:**
+   ```bash
+   uv run ubuntu-gemini-app check
+   ```
+
+5. **Run the voice agent:**
+   ```bash
+   uv run ubuntu-gemini-app run
+   ```
+   Say **"Hey Jarvis"** (or click **Talk** on the floating pill) to start speaking.
+
+## Optional Integrations
+
+### GNOME Global Keyboard Shortcut
+Run:
+```bash
+uv run ubuntu-gemini-app setup-hotkey
+```
+Bind the printed `ubuntu-gemini-app trigger` command to any shortcut (such as `Super+G`) in *Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts*.
+
+### Google Workspace (Gmail, Calendar, Drive, Docs, Tasks)
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable the **Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, and **Google Tasks** APIs.
+2. Configure the OAuth consent screen (**External**, add your email under **Test users**).
+3. Create an **OAuth 2.0 Client ID** of type **Desktop app**, download the JSON, and save it with `0600` permissions:
+   ```bash
+   mkdir -p ~/.config/ubuntu-gemini-app && chmod 700 ~/.config/ubuntu-gemini-app
+   mv ~/Downloads/client_secret_*.json ~/.config/ubuntu-gemini-app/google_oauth_client.json
+   chmod 600 ~/.config/ubuntu-gemini-app/google_oauth_client.json
+   ```
+4. Sign in via browser (stores the refresh token in GNOME Keyring, with a `0600` file fallback):
+   ```bash
+   uv run ubuntu-gemini-app auth-google
+   ```
+
+### Optional Local MCP Servers
+Create `~/.config/ubuntu-gemini-app/config.toml` to expose any stdio MCP server's tools to the voice agent:
+```toml
+[mcp_servers.example]
+command = "npx"
+args = ["-y", "@example/some-mcp-server"]
+risk_tier = "CONFIRM_REQUIRED"
+```
+
+## CLI Commands
+
+| Command | Description |
+| :--- | :--- |
+| `uv run ubuntu-gemini-app run` | Start daemon (wake word + IPC + GTK4 floating pill). Flags: `--no-wake-word`, `--no-ui` |
+| `uv run ubuntu-gemini-app trigger` | Wake the running daemon immediately (for GNOME hotkeys) |
+| `uv run ubuntu-gemini-app stop` | End the active conversation and return to standby |
+| `uv run ubuntu-gemini-app mute` / `unmute` | Mute or unmute microphone capture |
+| `uv run ubuntu-gemini-app status` | Print current daemon state as JSON |
+| `uv run ubuntu-gemini-app chat` | Run a single immediate session (`--text "..."` optional) |
+| `uv run ubuntu-gemini-app check` | Verify API key, PipeWire AEC, tools, and Workspace auth |
+| `uv run ubuntu-gemini-app setup-aec` | Write PipeWire WebRTC echo-cancellation config |
+| `uv run ubuntu-gemini-app setup-hotkey` | Print GNOME shortcut setup instructions |
+| `uv run ubuntu-gemini-app auth-google` | Run interactive Google Workspace OAuth2 sign-in |
+
+## Key Environment Variables (`.env`)
+
+See [`.env.example`](.env.example) for the complete list:
+
+- `GEMINI_API_KEY` — Required Gemini Developer API key.
+- `GEMINI_LIVE_MODEL` — Default `gemini-4-live`.
+- `GEMINI_LIVE_VOICE` — Prebuilt voice name (default `Kore`).
+- `GEMINI_THINKING_LEVEL` — `minimal` (fast default), `low`, `medium`, or `high`.
+- `WAKE_WORD_MODEL` — Default `hey_jarvis` (or path to a custom `.onnx` model).
+- `ECHO_PROTECTION` — `auto` (PipeWire AEC + RMS barge-in gate for speakers), `half_duplex` (strict mic mute while speaking), or `off` (full-duplex for headphones).
+- `ALLOWED_DIRS` — Colon-separated directories accessible to file tools (default `~/Documents:~/Downloads:~/Desktop`).
+
+## Running Tests
+
+```bash
+uv run pytest -v
+```
+
+## Security & Privacy Notes
+
+- Never commit `.env` or OAuth JSON/token files (all are excluded in [`.gitignore`](.gitignore)).
+- Local file tools strictly resolve symlinks and reject any path outside `ALLOWED_DIRS`.
+- Browser automation runs in an isolated Chrome profile (`~/.config/ubuntu-gemini-app/chrome-profile`) separate from your personal browser profile.
+- Google OAuth refresh tokens are stored in GNOME Keyring (Secret Service) with a `0600` fallback file.
