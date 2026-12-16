@@ -18,6 +18,13 @@ def _default_ipc_socket() -> Path:
     return Path.home() / ".cache" / "ubuntu-gemini-app" / "agent.sock"
 
 
+def _default_chrome_bridge_socket() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "ubuntu-gemini-chrome-bridge.sock"
+    return Path.home() / ".cache" / "ubuntu-gemini-app" / "chrome-bridge.sock"
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and .env."""
 
@@ -87,7 +94,15 @@ class Settings(BaseSettings):
         alias="GOOGLE_OAUTH_TOKEN_PATH",
     )
 
-    # Browser / CDP (Slice 4)
+    # Browser automation (Chrome Extension Bridge default + optional CDP fallback)
+    browser_backend: Literal["auto", "extension", "cdp"] = Field(
+        default="auto",
+        alias="BROWSER_BACKEND",
+    )
+    chrome_bridge_socket_path: Path = Field(
+        default_factory=_default_chrome_bridge_socket,
+        alias="CHROME_BRIDGE_SOCKET_PATH",
+    )
     chrome_profile_dir: Path = Field(
         default=Path("~/.config/ubuntu-gemini-app/chrome-profile"),
         alias="CHROME_PROFILE_DIR",
@@ -103,6 +118,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "ipc_socket_path",
+        "chrome_bridge_socket_path",
         "google_oauth_client_path",
         "google_oauth_token_path",
         "chrome_profile_dir",

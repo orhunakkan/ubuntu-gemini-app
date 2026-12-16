@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Ubuntu Gemini Browser Bridge",
+  "version": "1.0.0",
+  "description": "Local Native Messaging bridge connecting Ubuntu Gemini Voice Agent to your open Chrome tabs and web-to-app windows.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4NcD8duYUpy7dDu2pvp/i2YFzegc2STgBHDhyNQJUoP8U5Qss3Xjrra+3zQnnaSOE+lJ2UwXiO2hvdJIZTSYtNyTqT252cMOZY7UEP+xSvw+vYecvmfO/wbCNl4eSssg0HP5C0RwhGOupCNVYT191NpDO/HhFpIx6TvbRdaT+tkIU1dksor8qZ3xi2HDsEssXSXVnDma2ciph9ryyrcSrX9V7hFawPRihPLxuoChFWmBnhtqLg+eJOzrVn91wPyolbMAP/3Bv6y/VZusHTM19rIP0aTaUv7i+Er6h46lNp667vjP3+aye090CMazT6z2t7QVQolAc7CDfIOkGrQaAQIDAQAB",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "nativeMessaging",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Ubuntu Gemini Browser Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

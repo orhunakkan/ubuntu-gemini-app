@@ -8,12 +8,12 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 - **Zero-Cost Idle Standby:** Runs an offline **openWakeWord** ONNX model (`hey_jarvis` by default) locally; the Gemini Live WebSocket opens only when triggered and auto-sleeps after inactivity or *"goodbye"*.
 - **Speaker Echo Protection:** Pairs PipeWire WebRTC acoustic echo cancellation (`libpipewire-module-echo-cancel`) with a playback-aware RMS barge-in gate so speakers don't self-interrupt Gemini.
 - **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Mute`, `Stop`, `Restart`), and an optional floating GTK4 pill (`UI_MODE=pill`).
-- **54 Built-In Tools Across 4 Layers:**
-  - **App Launcher:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching.
+- **59 Built-In Tools Across 4 Layers:**
+  - **App Launcher & Window Closer:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching (`open_app`, `list_running_apps`, `close_app`, `close_all_apps`).
   - **Ubuntu System Controls:** Speaker volume/mute (`wpctl`), GNOME dark mode (`gsettings`), display brightness (GNOME D-Bus / `brightnessctl`), Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), MPRIS media playback (Spotify, Chrome/YouTube Music, VLC), and countdown timers (`notify-send`).
   - **Scoped Local Files & Wayland Clipboard:** Search, read, write, move, and delete files strictly within configured directories (`~/Documents`, `~/Downloads`, `~/Desktop`), plus `wl-paste` / `wl-copy`.
   - **Google Workspace (Optional OAuth2):** Gmail, Google Calendar, Google Drive, Google Docs, and Google Tasks with GNOME Keyring token storage.
-  - **Browser Automation (Playwright over CDP):** Launches an isolated persistent Chrome profile on demand (`~/.config/ubuntu-gemini-app/chrome-profile`) to read and interact with web apps without touching your daily browser or moving the mouse.
+  - **Live Chrome Extension Bridge (+ Optional CDP Fallback):** A local Manifest V3 Chrome extension (`chrome-extension/`) connected via Chrome Native Messaging over a `0600` Unix domain socket (zero TCP ports) lets the agent inspect and operate directly inside your existing Google Chrome tabs and `web-to-app` app windows (YouTube Music, Google Keep, Flights, etc.)—including Shadow DOM / Polymer SPAs—without ever launching a separate Chrome browser. Optional Playwright/CDP isolated mode remains available via `BROWSER_BACKEND=cdp`.
   - **Pluggable Native Adapters & Optional MCP Bridge:** Includes a safety-gated shell runner, MPRIS media controls, GNOME utility shortcuts, and support for connecting local stdio MCP servers via `config.toml`.
 
 ## Architecture
@@ -23,7 +23,7 @@ flowchart TD
     Mic["Microphone (PipeWire)"] --> Wake["Offline Wake Word (openWakeWord ONNX)"]
     Hotkey["GNOME Shortcut / IPC"] --> Daemon["VoiceAgentDaemon"]
     Wake --> Daemon
-    Daemon --> UI["GTK4 Floating Pill"]
+    Daemon --> UI["Top Bar Indicator / GTK4 Pill"]
     Daemon <--> Audio["Bidirectional PCM Stream + Echo Guard"]
     Audio <--> Live["Gemini 4 Live WebSocket (v1beta)"]
     Live <--> Gate["ToolRegistry & SafetyGate"]
@@ -31,7 +31,7 @@ flowchart TD
     Gate --> Sys["Ubuntu Controls (wpctl, nmcli, D-Bus, MPRIS)"]
     Gate --> Files["Scoped Local Files & Wayland Clipboard"]
     Gate --> GWS["Google Workspace (Gmail, Cal, Drive, Docs, Tasks)"]
-    Gate --> Browser["Chrome CDP / Playwright + Native & MCP Adapters"]
+    Gate --> Browser["Chrome MV3 Extension Bridge (Native Messaging / 0600 Unix Socket) + Native & MCP Adapters"]
 ```
 
 ## Safety Model
@@ -42,7 +42,7 @@ Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app
 | :--- | :--- | :--- |
 | `READ` | Runs immediately | Check volume, search files/emails, list calendar events, read-only shell commands (`ls`, `df`, `git status`) |
 | `SAFE_MUTATE` | Runs immediately | Open an app, adjust volume, toggle dark mode, create a Gmail draft, add a solo calendar event or task |
-| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `gmail_send`, `gmail_send_draft`, `delete_file`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`) |
+| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `gmail_send`, `gmail_send_draft`, `delete_file`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, `close_app`, `close_all_apps`, `browser_close_tab`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
 
 ## Requirements
 
@@ -90,6 +90,16 @@ Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app
 
 ## Optional Integrations
 
+### Live Chrome Extension Bridge (Main Chrome + `web-to-app` Windows)
+Operate directly inside your signed-in Google Chrome tabs and shared-profile `web-to-app` windows (YouTube Music, Google Keep, Flights, etc.) with zero open TCP ports:
+1. Run `./scripts/install.sh` (or `uv run ubuntu-gemini-app install-chrome-bridge`) to install the Chrome Native Messaging host manifest (`~/.config/google-chrome/NativeMessagingHosts/io.github.orhunakkan.ubuntu_gemini_bridge.json`).
+2. Open `chrome://extensions` in Google Chrome and enable **Developer mode**.
+3. Click **Load unpacked** and select this repository's `chrome-extension/` folder. Verify the extension badge shows **ON** or run:
+   ```bash
+   ubuntu-gemini-app browser-status --tabs
+   ```
+   *(Note: `chrome-extension/manifest.json` includes a public-only RSA key so Chrome assigns a deterministic unpacked extension ID `kdafaigknfjaflocfmlmebifjgggmmbk` with no private key stored anywhere. You can also pass `--extension-id <id>` to `./scripts/install.sh` or `install-chrome-bridge` if you use a custom ID.)*
+
 ### GNOME Global Keyboard Shortcut
 Run:
 ```bash
@@ -134,6 +144,8 @@ risk_tier = "CONFIRM_REQUIRED"
 | `uv run ubuntu-gemini-app setup-aec` | Write PipeWire WebRTC echo-cancellation config |
 | `uv run ubuntu-gemini-app setup-hotkey` | Print GNOME shortcut setup instructions |
 | `uv run ubuntu-gemini-app auth-google` | Run interactive Google Workspace OAuth2 sign-in |
+| `uv run ubuntu-gemini-app install-chrome-bridge` | Install Chrome Native Messaging host manifest for `chrome-extension/` |
+| `uv run ubuntu-gemini-app browser-status` | Check Chrome Extension Bridge connection (`--tabs` lists open Chrome/WebToApp tabs) |
 
 ## Key Environment Variables (`.env`)
 
@@ -146,6 +158,7 @@ See [`.env.example`](.env.example) for the complete list:
 - `WAKE_WORD_MODEL` — Default `hey_jarvis` (or path to a custom `.onnx` model).
 - `ECHO_PROTECTION` — `auto` (PipeWire AEC + RMS barge-in gate for speakers), `half_duplex` (strict mic mute while speaking), or `off` (full-duplex for headphones).
 - `UI_MODE` — `topbar` (Ubuntu Top Bar indicator, default, no Dock window) or `pill` (floating GTK4 pill).
+- `BROWSER_BACKEND` — `auto` (live Chrome Extension Bridge, default — never spawns an isolated Chrome window), `extension` (strictly extension bridge), or `cdp` (isolated Playwright/CDP Chrome profile).
 - `ALLOWED_DIRS` — Colon-separated directories accessible to file tools (default `~/Documents:~/Downloads:~/Desktop`).
 
 ## Running Tests
@@ -158,5 +171,5 @@ uv run pytest -v
 
 - Never commit `.env` or OAuth JSON/token files (all are excluded in [`.gitignore`](.gitignore)).
 - Local file tools strictly resolve symlinks and reject any path outside `ALLOWED_DIRS`.
-- Browser automation runs in an isolated Chrome profile (`~/.config/ubuntu-gemini-app/chrome-profile`) separate from your personal browser profile.
+- The Chrome Extension Bridge communicates strictly via Chrome Native Messaging (authenticated by extension ID) and a user-only `0600` Unix domain socket in `$XDG_RUNTIME_DIR` — no TCP port is opened, password input values are never read, and high-impact clicks/submissions/tab closures require spoken confirmation.
 - Google OAuth refresh tokens are stored in GNOME Keyring (Secret Service) with a `0600` fallback file.

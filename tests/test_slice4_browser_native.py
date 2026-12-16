@@ -114,9 +114,10 @@ async def test_browser_controller_mode_a_and_confirmation_gating(tmp_path: Path)
     reg = ToolRegistry()
     reg.register_plugin(BrowserControlPlugin(settings, controller=ctrl))
 
-    # Open URL & read page
+    # Open URL & read page (reuses matching already-open Google Flights tab by default)
     opened = await reg.dispatch("browser_open_url", {"url": "google.com/travel/flights"})
-    assert opened["url"] == "https://google.com/travel/flights"
+    assert opened["reused"] is True
+    assert "google.com/travel/flights" in opened["url"]
 
     tabs = await reg.dispatch("browser_list_tabs", {})
     assert tabs["count"] == 1

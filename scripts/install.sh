@@ -8,6 +8,21 @@ APPS_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 APP_ID="io.github.orhunakkan.UbuntuGeminiApp"
+CHROME_EXT_ID="${CHROME_EXTENSION_ID:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --extension-id)
+      CHROME_EXT_ID="${2:-}"
+      shift 2
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--extension-id <chrome-extension-id>]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 echo "==> Syncing Python 3.12 environment via uv..."
 uv sync --project "$REPO_DIR" --python 3.12
@@ -24,6 +39,13 @@ cat > "$BIN_DIR/ubuntu-gemini-app" <<EOF
 exec "$VENV_BIN" "\$@"
 EOF
 chmod 755 "$BIN_DIR/ubuntu-gemini-app"
+
+echo "==> Installing Chrome Native Messaging host for local Browser Bridge..."
+if [[ -n "$CHROME_EXT_ID" ]]; then
+  "$BIN_DIR/ubuntu-gemini-app" install-chrome-bridge --extension-id "$CHROME_EXT_ID"
+else
+  "$BIN_DIR/ubuntu-gemini-app" install-chrome-bridge
+fi
 
 echo "==> Installing app icon..."
 mkdir -p "$ICON_DIR"
@@ -88,15 +110,19 @@ WantedBy=graphical-session.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now ubuntu-gemini-app.service
+systemctl --user enable ubuntu-gemini-app.service
+systemctl --user restart ubuntu-gemini-app.service
 
 echo ""
 echo "Installation complete!"
-echo "  CLI:      $BIN_DIR/ubuntu-gemini-app"
-echo "  Launcher: $APPS_DIR/$APP_ID.desktop"
-echo "  Service:  ubuntu-gemini-app.service (enabled & started at login)"
+echo "  CLI:          $BIN_DIR/ubuntu-gemini-app"
+echo "  Chrome Host:  $BIN_DIR/ubuntu-gemini-chrome-host"
+echo "  Extension:    $REPO_DIR/chrome-extension (Load unpacked in chrome://extensions)"
+echo "  Launcher:     $APPS_DIR/$APP_ID.desktop"
+echo "  Service:      ubuntu-gemini-app.service (enabled & restarted)"
 echo ""
 echo "Useful commands:"
 echo "  ubuntu-gemini-app status"
+echo "  ubuntu-gemini-app browser-status --tabs"
 echo "  systemctl --user status ubuntu-gemini-app.service"
 echo "  journalctl --user -u ubuntu-gemini-app.service -f"

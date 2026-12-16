@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ubuntu Gemini Browser Bridge</title>
+    <style>
+      body {
+        width: 280px;
+        margin: 0;
+        padding: 14px;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0f172a;
+        color: #f1f5f9;
+        font-size: 13px;
+      }
+      h1 {
+        margin: 0 0 8px 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #1e293b;
+        margin-bottom: 10px;
+      }
+      .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #64748b;
+        flex-shrink: 0;
+      }
+      .dot.ok { background: #10b981; }
+      .dot.wait { background: #f59e0b; }
+      .meta {
+        font-size: 11px;
+        color: #94a3b8;
+        word-break: break-all;
+        margin-bottom: 10px;
+      }
+      .err {
+        font-size: 11px;
+        color: #fda4af;
+        margin-bottom: 10px;
+        display: none;
+      }
+      button {
+        width: 100%;
+        padding: 7px 10px;
+        border: 1px solid #334155;
+        border-radius: 6px;
+        background: #1e293b;
+        color: #e2e8f0;
+        cursor: pointer;
+        font-size: 12px;
+      }
+      button:hover {
+        background: #334155;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Ubuntu Gemini Browser Bridge</h1>
+    <div class="status">
+      <span id="dot" class="dot"></span>
+      <span id="label">Checking bridge status...</span>
+    </div>
+    <div id="err" class="err"></div>
+    <div class="meta">
+      Extension ID: <code id="ext-id">...</code>
+    </div>
+    <button id="reconnect" type="button">Reconnect to Daemon</button>
+    <script src="popup.js"></script>
+  </body>
+</html>

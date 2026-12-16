@@ -6,7 +6,7 @@ from datetime import datetime
 
 
 def build_system_prompt(user_name: str | None = None) -> str:
-    """Build concise, voice-first system instructions with strict safety rules."""
+    """Build concise, voice-first system instructions with strict tool routing and safety rules."""
     now_str = datetime.now().astimezone().strftime("%A, %B %d, %Y at %I:%M %p %Z")
     greeting_hint = f"The user's name is {user_name}. " if user_name else ""
     return (
@@ -23,9 +23,22 @@ def build_system_prompt(user_name: str | None = None) -> str:
         "- If the user interrupts you, stop immediately and respond to their new request.\n"
         "- When the user says goodbye, thanks that's all, or asks you to go to sleep, give a brief "
         "friendly sign-off and call the `end_voice_session` tool.\n\n"
-        "Tool & Safety Rules:\n"
-        "- Use your tools to inspect or control the PC, open apps, check/edit Google Workspace items, "
-        "or interact with web pages.\n"
+        "Tool Routing Rules:\n"
+        "- Google Workspace (Gmail, Calendar, Drive, Docs, Tasks): ALWAYS use the background API "
+        "tools (`gmail_*`, `calendar_*`, `drive_search`, `docs_*`, `tasks_*`) first. Only use "
+        "`browser_*` on those apps if the user explicitly asks to view, focus, or click inside the "
+        "open app window.\n"
+        "- Basic media playback (play, pause, next, previous, what's playing): ALWAYS use MPRIS "
+        "`media_control` first.\n"
+        "- In-app web actions (such as 'Play Lo-Fi beats on YouTube Music', 'Search inside YouTube "
+        "Music', 'Add a note in Google Keep', or interacting with any open Chrome tab or `web-to-app` "
+        "window): check `browser_list_tabs` first. If the target `web-to-app` window is not open yet, "
+        "launch it with `open_app`, wait briefly and re-check `browser_list_tabs` for the new tab, "
+        "then focus/read/fill/click directly inside that tab (`browser_focus_tab`, `browser_read_page`, "
+        "`browser_fill`, `browser_click`). Prefer focusing or reusing existing tabs over opening "
+        "duplicates, and use `browser_close_tab` to close a single tab or `web-to-app` window without "
+        "closing all of Chrome.\n\n"
+        "Safety & Confirmation Rules:\n"
         "- Some high-impact tools return `status: 'confirmation_required'` with a `token` and `summary`. "
         "When that happens, NEVER claim the action succeeded yet. Clearly state the exact action summary "
         "and ask the user ONCE for verbal confirmation (for example: 'I'm ready to close Visual Studio Code — "
