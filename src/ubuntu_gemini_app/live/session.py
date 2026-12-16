@@ -74,6 +74,7 @@ class GeminiLiveSession:
 
         self._active = False
         self._stop_event = asyncio.Event()
+        self._interrupt_event = asyncio.Event()
         self._last_activity = self._clock()
         self._resumption_handle: str | None = None
         self._in_flight_tools: dict[str, asyncio.Task[None]] = {}
@@ -188,6 +189,14 @@ class GeminiLiveSession:
         self._active = False
         self._stop_event.set()
 
+    async def interrupt_speaking(self) -> None:
+        """Immediately stop Gemini's current spoken output while staying in the conversation."""
+        self._touch()
+        self._interrupt_event.set()
+        if self.audio is not None:
+            await self.audio.flush_playback()
+        self._emit_status(AgentState.LISTENING, "Interrupted — listening")
+
     async def run(self, *, initial_text: str | None = None, play_chimes: bool = True) -> None:
         """Connect to gemini-4-live and run until silence timeout, goodbye, or stop()."""
         api_key = self.settings.ensure_api_key()
@@ -286,6 +295,7 @@ class GeminiLiveSession:
         rms_threshold = float(self.settings.barge_in_rms_threshold)
         tail = self.settings.playback_echo_tail_seconds
         consecutive_loud = 0
+        pending_loud_frame: bytes | None = None
         barge_in_open = False
 
         async for frame in self.audio.read_frames():
@@ -295,12 +305,19 @@ class GeminiLiveSession:
                 await asyncio.sleep(0.05)
                 continue
 
+            if self._interrupt_event.is_set():
+                self._interrupt_event.clear()
+                barge_in_open = True
+                consecutive_loud = 0
+                pending_loud_frame = None
+
             is_playing_fn = getattr(self.audio, "is_playing_output", None)
             playing = bool(is_playing_fn(tail)) if callable(is_playing_fn) else False
 
             out_frame = frame
             if not playing:
                 consecutive_loud = 0
+                pending_loud_frame = None
                 barge_in_open = False
             elif mode == "half_duplex":
                 out_frame = b"\x00" * len(frame)
@@ -310,10 +327,20 @@ class GeminiLiveSession:
                         consecutive_loud += 1
                         if consecutive_loud >= 2:
                             barge_in_open = True
+                            # Immediately silence Gemini's speakers so user doesn't talk over it
+                            await self.audio.flush_playback()
+                            self._emit_status(AgentState.LISTENING, "Interrupted — listening")
+                            if pending_loud_frame is not None:
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=pending_loud_frame, mime_type=mime)
+                                )
+                                pending_loud_frame = None
                         else:
+                            pending_loud_frame = frame
                             out_frame = b"\x00" * len(frame)
                     else:
                         consecutive_loud = 0
+                        pending_loud_frame = None
                         out_frame = b"\x00" * len(frame)
 
             await session.send_realtime_input(

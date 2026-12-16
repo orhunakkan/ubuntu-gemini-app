@@ -425,6 +425,7 @@ async def test_echo_protection_suppresses_echo_during_playback_and_allows_loud_b
         muted = False
         def __init__(self, frames: list[bytes]) -> None:
             self._frames = frames
+            self.flushed = 0
         def is_playing_output(self, tail: float = 0.5) -> bool:
             return True
         async def read_frames(self):
@@ -433,25 +434,29 @@ async def test_echo_protection_suppresses_echo_during_playback_and_allows_loud_b
         async def write_audio(self, pcm: bytes) -> None:
             pass
         async def flush_playback(self) -> None:
-            pass
+            self.flushed += 1
 
     # In auto mode: echo frames become silence, 2 consecutive loud frames open barge-in
+    # AND immediately flush local speaker playback + forward the buffered 1st loud frame!
     sent_blobs: list[bytes] = []
     class FakeWS:
         async def send_realtime_input(self, **kwargs: Any) -> None:
             if "audio" in kwargs:
                 sent_blobs.append(kwargs["audio"].data)
 
-    settings = Settings(_env_file=None, GEMINI_API_KEY="k", ECHO_PROTECTION="auto", BARGE_IN_RMS_THRESHOLD=1800)
-    live = GeminiLiveSession(settings, ToolRegistry(), EchoTestAudio([echo_frame, loud_frame, loud_frame, echo_frame]))
+    audio = EchoTestAudio([echo_frame, loud_frame, loud_frame, echo_frame])
+    settings = Settings(_env_file=None, GEMINI_API_KEY="k", ECHO_PROTECTION="auto", BARGE_IN_RMS_THRESHOLD=950)
+    live = GeminiLiveSession(settings, ToolRegistry(), audio)
     live._active = True
     await live._mic_send_loop(FakeWS())
 
-    assert len(sent_blobs) == 4
+    assert audio.flushed == 1
+    assert len(sent_blobs) == 5  # silence, silence(1st loud), flushed 1st loud, 2nd loud, trailing frame
     assert sent_blobs[0] == b"\x00" * len(echo_frame)  # echo gated
-    assert sent_blobs[1] == b"\x00" * len(loud_frame)  # 1st loud frame debounced
-    assert sent_blobs[2] == loud_frame  # 2nd consecutive loud frame opens barge-in!
-    assert sent_blobs[3] == echo_frame  # open while user speaks
+    assert sent_blobs[1] == b"\x00" * len(loud_frame)  # 1st loud frame buffered
+    assert sent_blobs[2] == loud_frame  # buffered 1st loud frame sent on trigger
+    assert sent_blobs[3] == loud_frame  # 2nd loud frame opens barge-in
+    assert sent_blobs[4] == echo_frame  # open while user speaks
 
     # In half_duplex mode: ALL frames during playback are silenced
     sent_hd: list[bytes] = []

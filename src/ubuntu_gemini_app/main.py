@@ -105,8 +105,16 @@ class VoiceAgentDaemon:
 
     async def _handle_ipc_command(self, cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
         if cmd == "trigger":
+            if self._active_session is not None:
+                await self._active_session.interrupt_speaking()
+                return {"ok": True, "action": "interrupted"}
             self._wake_event.set()
             return {"ok": True, "action": "triggered"}
+        if cmd == "interrupt":
+            if self._active_session is not None:
+                await self._active_session.interrupt_speaking()
+                return {"ok": True, "action": "interrupted"}
+            return {"ok": True, "action": "idle"}
         if cmd == "stop":
             if self._active_session is not None:
                 self._active_session.request_stop()
@@ -335,7 +343,8 @@ def cli(argv: list[str] | None = None) -> int:
     run_p.add_argument("--no-wake-word", action="store_true", help="Trigger only via hotkey/IPC")
     run_p.add_argument("--no-ui", action="store_true", help="Disable GTK4 floating pill")
 
-    sub.add_parser("trigger", help="Wake the running daemon (bind this to a GNOME hotkey)")
+    sub.add_parser("trigger", help="Wake the daemon (or interrupt Gemini if currently speaking)")
+    sub.add_parser("interrupt", help="Immediately interrupt Gemini mid-sentence and listen")
     sub.add_parser("launch", help="Wake the daemon if running, or start its systemd user service")
     sub.add_parser("stop", help="Stop the currently active voice conversation")
     sub.add_parser("mute", help="Mute the daemon microphone")
@@ -380,7 +389,7 @@ def cli(argv: list[str] | None = None) -> int:
                 return 0
             # Fallback to running directly if no systemd unit is installed
             command = "run"
-    if command in ("trigger", "stop", "mute", "unmute", "status"):
+    if command in ("trigger", "interrupt", "stop", "mute", "unmute", "status"):
         try:
             resp = send_ipc_command(settings.ipc_socket_path, command)
             print(json.dumps(resp, indent=2))

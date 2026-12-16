@@ -54,7 +54,7 @@ class Settings(BaseSettings):
         default="auto", alias="ECHO_PROTECTION"
     )
     barge_in_rms_threshold: int = Field(
-        default=1800, alias="BARGE_IN_RMS_THRESHOLD", ge=0, le=32767
+        default=950, alias="BARGE_IN_RMS_THRESHOLD", ge=0, le=32767
     )
     playback_echo_tail_seconds: float = Field(
         default=0.5, alias="PLAYBACK_ECHO_TAIL_SECONDS", ge=0.0, le=3.0
