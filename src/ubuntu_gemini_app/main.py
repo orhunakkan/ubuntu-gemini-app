@@ -332,6 +332,7 @@ def cli(argv: list[str] | None = None) -> int:
     run_p.add_argument("--no-ui", action="store_true", help="Disable GTK4 floating pill")
 
     sub.add_parser("trigger", help="Wake the running daemon (bind this to a GNOME hotkey)")
+    sub.add_parser("launch", help="Wake the daemon if running, or start its systemd user service")
     sub.add_parser("stop", help="Stop the currently active voice conversation")
     sub.add_parser("mute", help="Mute the daemon microphone")
     sub.add_parser("unmute", help="Unmute the daemon microphone")
@@ -356,6 +357,25 @@ def cli(argv: list[str] | None = None) -> int:
         return _cmd_setup_hotkey()
     if command == "auth-google":
         return _cmd_auth_google(settings)
+    if command == "launch":
+        try:
+            resp = send_ipc_command(settings.ipc_socket_path, "trigger")
+            print(json.dumps(resp, indent=2))
+            return 0 if resp.get("ok") else 1
+        except OSError:
+            import subprocess
+
+            res = subprocess.run(
+                ["systemctl", "--user", "start", "ubuntu-gemini-app.service"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                print("Started ubuntu-gemini-app.service")
+                return 0
+            # Fallback to running directly if no systemd unit is installed
+            command = "run"
     if command in ("trigger", "stop", "mute", "unmute", "status"):
         try:
             resp = send_ipc_command(settings.ipc_socket_path, command)

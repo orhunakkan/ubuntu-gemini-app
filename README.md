@@ -77,11 +77,16 @@ Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app
    uv run ubuntu-gemini-app check
    ```
 
-5. **Run the voice agent:**
+5. **Run interactively or install with login autostart:**
    ```bash
+   # Run in foreground:
    uv run ubuntu-gemini-app run
+
+   # Or install globally (~/.local/bin/ubuntu-gemini-app), add the Ubuntu app launcher,
+   # and enable systemd --user autostart at login:
+   ./scripts/install.sh
    ```
-   Say **"Hey Jarvis"** (or click **Talk** on the floating pill) to start speaking.
+   Say **"Hey Jarvis"** (or click **Talk** on the floating pill) to start speaking. To uninstall the desktop launcher and autostart service later, run `./scripts/uninstall.sh`.
 
 ## Optional Integrations
 

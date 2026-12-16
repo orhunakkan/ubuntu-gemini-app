@@ -141,10 +141,24 @@ class Settings(BaseSettings):
         return key
 
 
+def _resolve_default_env_file() -> Path | None:
+    """Locate .env from CWD, ~/.config/ubuntu-gemini-app/.env, or project root."""
+    candidates = [
+        Path.cwd() / ".env",
+        Path.home() / ".config" / "ubuntu-gemini-app" / ".env",
+        Path(__file__).resolve().parents[2] / ".env",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 def load_settings(env_file: str | Path | None = None) -> Settings:
     """Load settings from .env (if present) and process environment."""
-    if env_file is not None:
-        load_dotenv(env_file, override=False)
-        return Settings(_env_file=env_file)
+    target = Path(env_file) if env_file is not None else _resolve_default_env_file()
+    if target is not None and target.is_file():
+        load_dotenv(target, override=False)
+        return Settings(_env_file=target)
     load_dotenv(override=False)
     return Settings()
