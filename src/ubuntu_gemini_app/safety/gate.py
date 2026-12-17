@@ -43,6 +43,7 @@ class SafetyGate:
     ttl_seconds: float = 60.0
     clock: Callable[[], float] = time.monotonic
     on_pending_changed: Callable[[PendingAction | None], None] | None = None
+    audit_logger: Any | None = None
     _pending: dict[str, PendingAction] = field(default_factory=dict)
 
     def purge_expired(self) -> list[str]:
@@ -113,9 +114,41 @@ class SafetyGate:
             next_pending = next(iter(self._pending.values()), None)
             self.on_pending_changed(next_pending)
 
-        result = action.execute_fn(**action.args)
-        if inspect.isawaitable(result):
-            result = await result
+        started = time.monotonic()
+        try:
+            result = action.execute_fn(**action.args)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            if self.audit_logger is not None:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                try:
+                    self.audit_logger.record(
+                        tool_name=action.tool_name,
+                        risk_tier=RiskTier.CONFIRM_REQUIRED,
+                        args=action.args,
+                        outcome="error",
+                        duration_ms=duration_ms,
+                        summary=str(exc),
+                    )
+                except Exception:
+                    pass
+            raise
+
+        if self.audit_logger is not None:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            try:
+                self.audit_logger.record(
+                    tool_name=action.tool_name,
+                    risk_tier=RiskTier.CONFIRM_REQUIRED,
+                    args=action.args,
+                    outcome="confirmed",
+                    duration_ms=duration_ms,
+                    summary=action.summary,
+                )
+            except Exception:
+                pass
+
         return {
             "status": "executed",
             "tool": action.tool_name,
@@ -144,6 +177,18 @@ class SafetyGate:
         if self.on_pending_changed:
             next_pending = next(iter(self._pending.values()), None)
             self.on_pending_changed(next_pending)
+        if self.audit_logger is not None:
+            try:
+                self.audit_logger.record(
+                    tool_name=action.tool_name,
+                    risk_tier=RiskTier.CONFIRM_REQUIRED,
+                    args=action.args,
+                    outcome="cancelled",
+                    duration_ms=0,
+                    summary=action.summary,
+                )
+            except Exception:
+                pass
         return {
             "status": "cancelled",
             "token": action.token,

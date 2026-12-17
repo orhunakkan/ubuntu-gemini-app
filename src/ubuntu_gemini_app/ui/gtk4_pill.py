@@ -66,6 +66,7 @@ class GeminiPillApp(Gtk.Application):
         self._state_label: Gtk.Label | None = None
         self._detail_label: Gtk.Label | None = None
         self._mute_btn: Gtk.Button | None = None
+        self._ptt_down: bool = False
 
     def do_activate(self) -> None:
         provider = Gtk.CssProvider()
@@ -80,7 +81,7 @@ class GeminiPillApp(Gtk.Application):
         win.set_title("Gemini Voice")
         win.set_decorated(False)
         win.set_resizable(False)
-        win.set_default_size(360, 48)
+        win.set_default_size(410, 48)
         win.add_css_class("pill-window")
 
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -104,6 +105,16 @@ class GeminiPillApp(Gtk.Application):
         talk_btn.add_css_class("pill-btn")
         talk_btn.connect("clicked", lambda *_: self._send_cmd("trigger"))
 
+        ptt_btn = Gtk.Button(label="PTT")
+        ptt_btn.add_css_class("pill-btn")
+        ptt_btn.set_tooltip_text("Hold to Talk (Push-to-Talk)")
+        ptt_gesture = Gtk.GestureClick.new()
+        ptt_gesture.set_button(1)
+        ptt_gesture.connect("pressed", self._on_ptt_pressed)
+        ptt_gesture.connect("released", self._on_ptt_released)
+        ptt_gesture.connect("stopped", self._on_ptt_released)
+        ptt_btn.add_controller(ptt_gesture)
+
         self._mute_btn = Gtk.Button(label="Mute")
         self._mute_btn.add_css_class("pill-btn")
         self._mute_btn.connect("clicked", lambda *_: self._send_cmd("toggle_mute"))
@@ -117,6 +128,7 @@ class GeminiPillApp(Gtk.Application):
             self._state_label,
             self._detail_label,
             talk_btn,
+            ptt_btn,
             self._mute_btn,
             stop_btn,
         ):
@@ -127,6 +139,16 @@ class GeminiPillApp(Gtk.Application):
 
         thread = threading.Thread(target=self._subscribe_loop, daemon=True)
         thread.start()
+
+    def _on_ptt_pressed(self, _gesture: Gtk.GestureClick, _n_press: int, _x: float, _y: float) -> None:
+        if not self._ptt_down:
+            self._ptt_down = True
+            self._send_cmd("ptt_press")
+
+    def _on_ptt_released(self, *_args) -> None:
+        if self._ptt_down:
+            self._ptt_down = False
+            self._send_cmd("ptt_release")
 
     def _send_cmd(self, cmd: str) -> None:
         try:

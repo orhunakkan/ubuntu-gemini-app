@@ -161,6 +161,20 @@ def _ensure_state_icons(icon_dir: Path) -> None:
         (icon_dir / f"{icon_name}.svg").write_text(svg, encoding="utf-8")
 
 
+def _format_usage_today(today: dict | None) -> str:
+    if not isinstance(today, dict):
+        return "Usage today: 0.0 min · 0 tok"
+    dur_sec = float(today.get("duration_seconds") or 0.0)
+    tokens = int(today.get("total_tokens") or 0)
+    if tokens >= 1_000_000:
+        tok_str = f"{tokens / 1_000_000:.1f}M"
+    elif tokens >= 1_000:
+        tok_str = f"{tokens / 1_000:.1f}k"
+    else:
+        tok_str = str(tokens)
+    return f"Usage today: {dur_sec / 60.0:.1f} min · {tok_str} tok"
+
+
 class TopBarIndicator:
     """Exports StatusNotifierItem + DBusMenu to Ubuntu GNOME Top Bar."""
 
@@ -178,6 +192,7 @@ class TopBarIndicator:
         self.pending_summary: str | None = None
         self.muted = False
         self.screen_sharing = False
+        self.usage_today_label = "Usage today: 0.0 min · 0 tok"
         self.revision = 1
         self._stop = False
 
@@ -319,6 +334,11 @@ class TopBarIndicator:
                 "enabled": GLib.Variant("b", False),
                 "visible": GLib.Variant("b", True),
             },
+            15: {
+                "label": GLib.Variant("s", self.usage_today_label),
+                "enabled": GLib.Variant("b", False),
+                "visible": GLib.Variant("b", True),
+            },
         }
         if self.pending_summary:
             items[10] = {
@@ -374,6 +394,11 @@ class TopBarIndicator:
                 },
                 7: {
                     "type": GLib.Variant("s", "separator"),
+                    "visible": GLib.Variant("b", True),
+                },
+                16: {
+                    "label": GLib.Variant("s", "Preferences…"),
+                    "enabled": GLib.Variant("b", True),
                     "visible": GLib.Variant("b", True),
                 },
                 8: {
@@ -468,6 +493,8 @@ class TopBarIndicator:
             self._send_cmd("toggle_dictation")
         elif item_id == 14:
             self._send_cmd("open_companion")
+        elif item_id == 16:
+            self._send_cmd("open_preferences")
         elif item_id == 8:
             subprocess.Popen(
                 ["systemctl", "--user", "restart", "ubuntu-gemini-app.service"],
@@ -489,7 +516,47 @@ class TopBarIndicator:
         except OSError:
             pass
 
+    def _refresh_usage_async(self) -> None:
+        def _worker() -> None:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(2.0)
+                    sock.connect(self.socket_path)
+                    sock.sendall((json.dumps({"cmd": "status"}) + "\n").encode("utf-8"))
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                if data:
+                    resp = json.loads(data.decode("utf-8"))
+                    if isinstance(resp, dict) and "usage_today" in resp:
+                        label = _format_usage_today(resp.get("usage_today"))
+                        GLib.idle_add(self._apply_usage_label, label)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_usage_label(self, label: str) -> bool:
+        if label != self.usage_today_label:
+            self.usage_today_label = label
+            self.revision += 1
+            try:
+                self.conn.emit_signal(
+                    None,
+                    self.MENU_PATH,
+                    "com.canonical.dbusmenu",
+                    "LayoutUpdated",
+                    GLib.Variant("(ui)", (self.revision, 0)),
+                )
+            except Exception:
+                pass
+        return False
+
     def _subscribe_loop(self) -> None:
+        self._refresh_usage_async()
         while not self._stop:
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -514,12 +581,17 @@ class TopBarIndicator:
         GLib.idle_add(self._quit)
 
     def _apply_status(self, payload: dict) -> bool:
+        prev_state = self.state
         self.state = str(payload.get("state", "Idle"))
         self.detail = str(payload.get("detail", "Ready"))
         self.pending_token = payload.get("pending_token")
         self.pending_summary = payload.get("pending_summary")
         self.muted = bool(payload.get("muted", False))
         self.screen_sharing = bool(payload.get("screen_sharing", False))
+        if "usage_today" in payload:
+            self.usage_today_label = _format_usage_today(payload.get("usage_today"))
+        elif self.state == "Idle" and prev_state != "Idle":
+            self._refresh_usage_async()
         self.revision += 1
 
         _icon_name, _color, label = self._current_meta()
