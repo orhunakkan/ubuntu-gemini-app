@@ -7,7 +7,7 @@ import contextlib
 import logging
 import re
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 from google import genai
 from google.genai import types
@@ -64,6 +64,8 @@ class GeminiLiveSession:
         on_status: Callable[[StatusEvent], None] | None = None,
         client_factory: Callable[[str], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        memory_store: Any | None = None,
+        echo_protection_override: str | None = None,
     ) -> None:
         self.settings = settings
         self.registry = registry
@@ -71,6 +73,12 @@ class GeminiLiveSession:
         self._on_status = on_status
         self._client_factory = client_factory or self._default_client_factory
         self._clock = clock
+        self._memory_store = memory_store
+        self._echo_protection = (
+            echo_protection_override
+            if echo_protection_override is not None
+            else settings.echo_protection
+        )
 
         self._active = False
         self._stop_event = asyncio.Event()
@@ -83,6 +91,9 @@ class GeminiLiveSession:
         self._model_speaking_turn = False
         self._current_state = AgentState.IDLE
         self._goodbye_requested = False
+        self._live_session: Any | None = None
+        self._screen_share_task: asyncio.Task[None] | None = None
+        self._screen_sharing = False
 
         # Ensure end_voice_session tool is always registered
         if self.registry.get("end_voice_session") is None:
@@ -116,12 +127,23 @@ class GeminiLiveSession:
         self._goodbye_requested = True
         return {"status": "ending_session", "reason": reason}
 
+    @property
+    def is_screen_sharing(self) -> bool:
+        return self._screen_sharing
+
     def build_live_config(self) -> types.LiveConnectConfig:
         """Build a current google-genai >= 3.2.0 LiveConnectConfig for gemini-4-live."""
+        memory_block = ""
+        if self._memory_store is not None:
+            try:
+                memory_block = self._memory_store.format_for_prompt()
+            except Exception as exc:
+                logger.warning("Failed loading memories for system prompt: %s", exc)
+
         kwargs: dict[str, Any] = {
             "response_modalities": [types.Modality.AUDIO],
             "system_instruction": types.Content(
-                parts=[types.Part(text=build_system_prompt())]
+                parts=[types.Part(text=build_system_prompt(memory_block=memory_block))]
             ),
             "input_audio_transcription": types.AudioTranscriptionConfig(),
             "output_audio_transcription": types.AudioTranscriptionConfig(),
@@ -148,11 +170,16 @@ class GeminiLiveSession:
                 thinking_level=thinking_level
             )
 
-        genai_tools = self.registry.to_genai_tools()
-        if genai_tools:
-            kwargs["tools"] = genai_tools
+        tools = list(self.registry.to_genai_tools())
+        if self.settings.enable_google_search:
+            tools.append(types.Tool(google_search=types.GoogleSearch()))
+        if tools:
+            kwargs["tools"] = tools
 
-        if self.settings.echo_protection != "off":
+        if self.settings.enable_proactive_video:
+            kwargs["proactivity"] = types.ProactivityConfig(proactive_video=True)
+
+        if self._echo_protection != "off":
             kwargs["realtime_input_config"] = types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
@@ -178,6 +205,7 @@ class GeminiLiveSession:
                 pending_token=active_pending.token if active_pending else None,
                 pending_summary=active_pending.summary if active_pending else None,
                 muted=self.audio.muted if self.audio else False,
+                screen_sharing=self._screen_sharing,
             )
         )
 
@@ -197,7 +225,86 @@ class GeminiLiveSession:
             await self.audio.flush_playback()
         self._emit_status(AgentState.LISTENING, "Interrupted — listening")
 
-    async def run(self, *, initial_text: str | None = None, play_chimes: bool = True) -> None:
+    async def send_image_frame(self, jpeg_bytes: bytes) -> bool:
+        """Send a JPEG video frame into the active Gemini 4 Live session."""
+        if self._live_session is None or not jpeg_bytes:
+            return False
+        await self._live_session.send_realtime_input(
+            video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+        )
+        self._touch()
+        return True
+
+    async def start_screen_share(
+        self,
+        capture_fn: Callable[[], Awaitable[bytes]],
+        fps: float = 1.0,
+    ) -> dict[str, Any]:
+        """Start periodic visual frame streaming into the active Live session."""
+        clamped_fps = max(0.2, min(2.0, float(fps)))
+        if self._screen_share_task is not None and not self._screen_share_task.done():
+            await self.stop_screen_share()
+
+        self._screen_sharing = True
+        self._emit_status(self._current_state, "Screen sharing active")
+        self._screen_share_task = asyncio.create_task(
+            self._screen_share_loop(capture_fn, clamped_fps)
+        )
+        return {"status": "ok", "screen_sharing": True, "fps": clamped_fps}
+
+    async def stop_screen_share(self) -> dict[str, Any]:
+        """Stop periodic visual frame streaming if active."""
+        was_active = self._screen_sharing
+        self._screen_sharing = False
+        task = self._screen_share_task
+        self._screen_share_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if was_active:
+            self._emit_status(self._current_state, "Screen sharing stopped")
+        return {"status": "ok", "screen_sharing": False, "was_active": was_active}
+
+    async def _screen_share_loop(
+        self,
+        capture_fn: Callable[[], Awaitable[bytes]],
+        fps: float,
+    ) -> None:
+        interval = 1.0 / max(0.2, fps)
+        consecutive_errors = 0
+        try:
+            while self._screen_sharing and not self._stop_event.is_set():
+                try:
+                    jpeg_bytes = await capture_fn()
+                    if jpeg_bytes:
+                        await self.send_image_frame(jpeg_bytes)
+                    consecutive_errors = 0
+                    await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_errors += 1
+                    backoff = min(5.0, interval * (2 ** min(consecutive_errors, 4)))
+                    logger.warning(
+                        "Screen share capture error (attempt %d, backoff %.1fs): %s",
+                        consecutive_errors,
+                        backoff,
+                        exc,
+                    )
+                    await asyncio.sleep(backoff)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._screen_sharing = False
+
+    async def run(
+        self,
+        *,
+        initial_text: str | None = None,
+        play_chimes: bool = True,
+        on_connected: Callable[[GeminiLiveSession], Awaitable[None]] | None = None,
+    ) -> None:
         """Connect to gemini-4-live and run until silence timeout, goodbye, or stop()."""
         api_key = self.settings.ensure_api_key()
         client = self._client_factory(api_key)
@@ -219,9 +326,12 @@ class GeminiLiveSession:
         try:
             while self._active and not self._stop_event.is_set():
                 should_reconnect = await self._run_connection(
-                    client, initial_text=initial_text
+                    client,
+                    initial_text=initial_text,
+                    on_connected=on_connected,
                 )
                 initial_text = None  # Only send initial prompt once
+                on_connected = None  # Only invoke startup hook once
                 if not should_reconnect:
                     break
         except Exception as exc:
@@ -234,6 +344,7 @@ class GeminiLiveSession:
             raise
         finally:
             self._active = False
+            await self.stop_screen_share()
             await self._cancel_all_tools()
             if play_chimes and self.audio is not None:
                 await self.audio.write_audio(
@@ -241,7 +352,13 @@ class GeminiLiveSession:
                 )
             self._emit_status(AgentState.IDLE, "Standing by")
 
-    async def _run_connection(self, client: Any, *, initial_text: str | None) -> bool:
+    async def _run_connection(
+        self,
+        client: Any,
+        *,
+        initial_text: str | None,
+        on_connected: Callable[[GeminiLiveSession], Awaitable[None]] | None = None,
+    ) -> bool:
         """Run a single WebSocket lifecycle. Returns True if GoAway requested reconnect."""
         config = self.build_live_config()
         reconnect_requested = False
@@ -250,48 +367,55 @@ class GeminiLiveSession:
             model=self.settings.gemini_live_model,
             config=config,
         ) as session:
-            if initial_text:
-                self._touch()
-                self._emit_status(AgentState.THINKING, initial_text)
-                await session.send_realtime_input(text=initial_text)
-
-            tasks: list[asyncio.Task[Any]] = []
-            receiver_task = asyncio.create_task(self._receive_loop(session))
-            watchdog_task = asyncio.create_task(self._inactivity_watchdog())
-            tasks.extend([receiver_task, watchdog_task])
-
-            if self.audio is not None:
-                mic_task = asyncio.create_task(self._mic_send_loop(session))
-                tasks.append(mic_task)
-
-            stop_waiter = asyncio.create_task(self._stop_event.wait())
-            tasks.append(stop_waiter)
-
+            self._live_session = session
             try:
-                done, pending = await asyncio.wait(
-                    tasks, return_when=asyncio.FIRST_COMPLETED
-                )
-                if receiver_task in done and not receiver_task.cancelled():
-                    exc = receiver_task.exception()
-                    if exc is not None:
-                        raise exc
-                    reconnect_requested = bool(receiver_task.result())
+                if on_connected is not None:
+                    await on_connected(self)
+                if initial_text:
+                    self._touch()
+                    self._emit_status(AgentState.THINKING, initial_text)
+                    await session.send_realtime_input(text=initial_text)
+
+                tasks: list[asyncio.Task[Any]] = []
+                receiver_task = asyncio.create_task(self._receive_loop(session))
+                watchdog_task = asyncio.create_task(self._inactivity_watchdog())
+                tasks.extend([receiver_task, watchdog_task])
+
+                if self.audio is not None:
+                    mic_task = asyncio.create_task(self._mic_send_loop(session))
+                    tasks.append(mic_task)
+
+                stop_waiter = asyncio.create_task(self._stop_event.wait())
+                tasks.append(stop_waiter)
+
+                try:
+                    done, pending = await asyncio.wait(
+                        tasks, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if receiver_task in done and not receiver_task.cancelled():
+                        exc = receiver_task.exception()
+                        if exc is not None:
+                            raise exc
+                        reconnect_requested = bool(receiver_task.result())
+                finally:
+                    await self.stop_screen_share()
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    for task in tasks:
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
+                    with contextlib.suppress(Exception):
+                        await session.send_realtime_input(audio_stream_end=True)
             finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                for task in tasks:
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await task
-                with contextlib.suppress(Exception):
-                    await session.send_realtime_input(audio_stream_end=True)
+                self._live_session = None
 
         return reconnect_requested and self._active and not self._stop_event.is_set()
 
     async def _mic_send_loop(self, session: Any) -> None:
         assert self.audio is not None
         mime = f"audio/pcm;rate={self.settings.input_sample_rate}"
-        mode = self.settings.echo_protection
+        mode = self._echo_protection
         rms_threshold = float(self.settings.barge_in_rms_threshold)
         tail = self.settings.playback_echo_tail_seconds
         consecutive_loud = 0

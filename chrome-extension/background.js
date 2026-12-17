@@ -71,6 +71,7 @@ function sendHello() {
         "fill",
         "run_action",
         "close_tab",
+        "capture_tab",
       ],
     });
   } catch (err) {
@@ -282,6 +283,8 @@ async function dispatchRpc(method, params) {
       return await rpcRunAction(params);
     case "close_tab":
       return await rpcCloseTab(params.tab_id);
+    case "capture_tab":
+      return await rpcCaptureTab(params);
     default:
       throw new Error(`Unknown Chrome bridge RPC method: ${method}`);
   }
@@ -558,6 +561,45 @@ async function rpcCloseTab(tabId) {
     backend: "chrome_extension",
     ...info,
   };
+}
+
+async function rpcCaptureTab(params) {
+  try {
+    const rawQuality = params.quality !== undefined && params.quality !== null
+      ? Number(params.quality)
+      : 75;
+    const quality = Number.isFinite(rawQuality)
+      ? Math.max(1, Math.min(100, Math.round(rawQuality)))
+      : 75;
+    const { tab } = await resolveTargetTab(params.tab_id ?? null);
+    if (params.tab_id !== null && params.tab_id !== undefined) {
+      const win = await chrome.windows.get(tab.windowId);
+      if (win.state === "minimized") {
+        await chrome.windows.update(tab.windowId, { state: "normal", focused: true });
+      }
+      if (!tab.active) {
+        await chrome.tabs.update(tab.id, { active: true });
+      }
+    }
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: "jpeg",
+      quality,
+    });
+    const imageBase64 = String(dataUrl || "").replace(/^data:image\/jpeg;base64,/, "");
+    return {
+      status: "ok",
+      mime_type: "image/jpeg",
+      image_base64: imageBase64,
+      tab_id: tab.id,
+      title: tab.title || "",
+      url: tab.url || tab.pendingUrl || "",
+    };
+  } catch (err) {
+    return {
+      status: "error",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------

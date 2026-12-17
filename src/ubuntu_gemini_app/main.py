@@ -12,16 +12,18 @@ from pathlib import Path
 import shutil
 import signal
 import sys
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from ubuntu_gemini_app.audio.io_stream import (
     AudioIOStream,
     check_pipewire_aec,
     configure_pipewire_aec,
 )
+from ubuntu_gemini_app.audio.routing import AudioEnvironmentController
 from ubuntu_gemini_app.audio.wake_word import WakeWordDetector
 from ubuntu_gemini_app.config import Settings, load_settings
 from ubuntu_gemini_app.live.session import GeminiLiveSession
+from ubuntu_gemini_app.memory import MemoryPlugin, MemoryStore
 from ubuntu_gemini_app.safety.gate import SafetyGate
 from ubuntu_gemini_app.state import AgentState, StatusEvent
 from ubuntu_gemini_app.tools.chrome_bridge import (
@@ -35,15 +37,47 @@ from ubuntu_gemini_app.tools.chrome_bridge import (
     install_native_messaging_manifests,
 )
 from ubuntu_gemini_app.tools.registry import ToolRegistry
+from ubuntu_gemini_app.tools.vision import (
+    ScreenCaptureBackend,
+    ScreenCaptureError,
+    VisionPlugin,
+)
 from ubuntu_gemini_app.ui.indicator import IPCServer, StatusIndicator, send_ipc_command
 
 logger = logging.getLogger(__name__)
+
+
+class _SessionScreenShareProxy:
+    """Delegates VisionPlugin screen-share start/stop to whichever Live session is active."""
+
+    def __init__(self, get_session: Callable[[], GeminiLiveSession | None]) -> None:
+        self._get_session = get_session
+
+    async def start_screen_share(
+        self,
+        capture_fn: Callable[[], Awaitable[bytes]],
+        fps: float = 1.0,
+    ) -> dict[str, Any]:
+        session = self._get_session()
+        if session is None:
+            return {"status": "error", "error": "No active Gemini Live session."}
+        return await session.start_screen_share(capture_fn, fps=fps)
+
+    async def stop_screen_share(self) -> dict[str, Any]:
+        session = self._get_session()
+        if session is None:
+            return {"status": "ok", "screen_sharing": False, "was_active": False}
+        return await session.stop_screen_share()
 
 
 def build_default_registry(
     settings: Settings,
     on_pending_changed=None,
     chrome_bridge: Any | None = None,
+    memory_store: MemoryStore | None = None,
+    vision_backend: ScreenCaptureBackend | None = None,
+    frame_sender: Callable[[bytes], Awaitable[bool]] | None = None,
+    screen_share_controller: Any | None = None,
 ) -> ToolRegistry:
     """Create the ToolRegistry with SafetyGate and all available tool plugins."""
     gate = SafetyGate(
@@ -51,6 +85,24 @@ def build_default_registry(
         on_pending_changed=on_pending_changed,
     )
     registry = ToolRegistry(safety_gate=gate)
+
+    # Persistent personal memory plugin
+    store = memory_store or MemoryStore(settings.memory_db_path)
+    registry.register_plugin(MemoryPlugin(store))
+
+    # Screen & browser-tab vision plugin
+    if settings.enable_vision:
+        backend = vision_backend or ScreenCaptureBackend(
+            chrome_bridge=chrome_bridge,
+            max_width=settings.vision_max_width,
+        )
+        registry.register_plugin(
+            VisionPlugin(
+                backend=backend,
+                frame_sender=frame_sender,
+                screen_share_controller=screen_share_controller,
+            )
+        )
 
     # Register optional Slice 2-4 plugins if modules are present
     try:
@@ -116,8 +168,42 @@ class VoiceAgentDaemon:
             mode=settings.ui_mode,
         )
         self._chrome_bridge = ChromeExtensionBridgeServer(settings.chrome_bridge_socket_path)
-        self._registry = build_default_registry(settings, chrome_bridge=self._chrome_bridge)
+        self._memory_store = MemoryStore(settings.memory_db_path)
+        self._audio_env = AudioEnvironmentController()
+        self._vision_backend = ScreenCaptureBackend(
+            chrome_bridge=self._chrome_bridge,
+            max_width=settings.vision_max_width,
+        )
+        self._pending_initial_capture = False
+        self._pending_screen_share: tuple[str, float] | None = None
+        self._registry = build_default_registry(
+            settings,
+            chrome_bridge=self._chrome_bridge,
+            memory_store=self._memory_store,
+            vision_backend=self._vision_backend,
+            frame_sender=self._send_live_frame,
+            screen_share_controller=_SessionScreenShareProxy(lambda: self._active_session),
+        )
         self._mcp_bridge = None
+
+    async def _send_live_frame(self, jpeg_bytes: bytes) -> bool:
+        if self._active_session is None:
+            return False
+        return await self._active_session.send_image_frame(jpeg_bytes)
+
+    def _make_capture_fn(self, source: str) -> Callable[[], Awaitable[bytes]]:
+        src = source if source in ("desktop", "browser_tab") else "desktop"
+
+        async def _capture() -> bytes:
+            if src == "browser_tab":
+                jpeg_bytes, _meta = await self._vision_backend.capture_browser_tab()
+                return jpeg_bytes
+            jpeg_bytes, _meta = await asyncio.to_thread(
+                self._vision_backend.capture_desktop_screen
+            )
+            return jpeg_bytes
+
+        return _capture
 
     def _on_status(self, event: StatusEvent) -> None:
         logger.info("[%s] %s", event.state.value, event.detail)
@@ -179,6 +265,60 @@ class VoiceAgentDaemon:
                 return {"ok": False, "not_connected": True, "error": str(exc)}
             except ChromeBridgeError as exc:
                 return {"ok": False, "error": str(exc)}
+        if cmd == "capture_screen":
+            if not self.settings.enable_vision:
+                return {"ok": False, "error": "Vision is disabled (ENABLE_VISION=false)."}
+            if self._active_session is not None:
+                try:
+                    jpeg_bytes, meta = await asyncio.to_thread(
+                        self._vision_backend.capture_desktop_screen
+                    )
+                    sent = await self._active_session.send_image_frame(jpeg_bytes)
+                    if not sent:
+                        return {"ok": False, "error": "Active session is not connected yet."}
+                    return {
+                        "ok": True,
+                        "action": "captured",
+                        "source": meta["source"],
+                        "bytes": meta["bytes"],
+                    }
+                except ScreenCaptureError as exc:
+                    return {"ok": False, "error": str(exc)}
+            self._pending_initial_capture = True
+            self._wake_event.set()
+            return {"ok": True, "action": "waking_to_capture"}
+        if cmd == "toggle_screen_share":
+            if not self.settings.enable_vision:
+                return {"ok": False, "error": "Vision is disabled (ENABLE_VISION=false)."}
+            enabled = payload.get("enabled")
+            source = str(payload.get("source") or "desktop")
+            fps = float(payload.get("fps") or self.settings.screen_share_fps)
+            if self._active_session is not None:
+                should_enable = (
+                    (not self._active_session.is_screen_sharing)
+                    if enabled is None
+                    else bool(enabled)
+                )
+                if not should_enable:
+                    res = await self._active_session.stop_screen_share()
+                    return {"ok": True, **res}
+                res = await self._active_session.start_screen_share(
+                    self._make_capture_fn(source),
+                    fps=fps,
+                )
+                return {"ok": True, "source": source, **res}
+            should_enable = True if enabled is None else bool(enabled)
+            if should_enable:
+                self._pending_screen_share = (source, fps)
+                self._wake_event.set()
+                return {
+                    "ok": True,
+                    "screen_sharing": True,
+                    "source": source,
+                    "action": "waking_for_screen_share",
+                }
+            self._pending_screen_share = None
+            return {"ok": True, "screen_sharing": False}
         if cmd == "shutdown":
             self.request_shutdown()
             return {"ok": True, "action": "shutting_down"}
@@ -241,19 +381,57 @@ class VoiceAgentDaemon:
                     break
                 self._wake_event.clear()
 
+                effective_echo, echo_reason = self._audio_env.resolve_echo_protection(
+                    self.settings.echo_protection,
+                    self.settings.auto_detect_headphones,
+                )
+                logger.info(
+                    "Resolved echo protection: %s (%s)", effective_echo, echo_reason
+                )
+
+                pending_capture = self._pending_initial_capture
+                self._pending_initial_capture = False
+                pending_share = self._pending_screen_share
+                self._pending_screen_share = None
+
+                async def _on_connected(active_sess: GeminiLiveSession) -> None:
+                    if pending_capture:
+                        try:
+                            jpeg_bytes, _meta = await asyncio.to_thread(
+                                self._vision_backend.capture_desktop_screen
+                            )
+                            await active_sess.send_image_frame(jpeg_bytes)
+                        except Exception as exc:
+                            logger.warning("Pending initial screen capture failed: %s", exc)
+                    if pending_share is not None:
+                        share_src, share_fps = pending_share
+                        await active_sess.start_screen_share(
+                            self._make_capture_fn(share_src),
+                            fps=share_fps,
+                        )
+
                 session = GeminiLiveSession(
                     self.settings,
                     self._registry,
                     self._audio,
                     on_status=self._on_status,
+                    memory_store=self._memory_store,
+                    echo_protection_override=effective_echo,
                 )
                 self._active_session = session
                 try:
-                    await session.run()
+                    self._audio_env.duck_other_streams(
+                        self.settings.auto_duck_media,
+                        self.settings.duck_volume_percent,
+                    )
+                    await session.run(
+                        on_connected=_on_connected if (pending_capture or pending_share) else None
+                    )
                 except Exception as exc:
                     logger.error("Live session ended with error: %s", exc)
                     await asyncio.sleep(1.0)
                 finally:
+                    self._audio_env.restore_other_streams()
                     self._active_session = None
                     if detector is not None:
                         detector.reset()
@@ -313,7 +491,27 @@ def _cmd_check(settings: Settings) -> int:
 
     aec = check_pipewire_aec()
     print(f"[{'OK' if aec.aec_active else 'INFO'}] PipeWire AEC: {aec.recommendation}")
+
+    audio_env = AudioEnvironmentController()
+    hp_detected, hp_reason = audio_env.detect_headphones()
+    eff_echo, echo_reason = audio_env.resolve_echo_protection(
+        settings.echo_protection,
+        settings.auto_detect_headphones,
+    )
+    print(
+        f"[{'OK' if hp_detected else 'INFO'}] Headphones: "
+        f"{'detected' if hp_detected else 'not detected'} ({hp_reason})"
+    )
+    print(
+        f"[INFO] Effective echo protection: {eff_echo} "
+        f"(configured={settings.echo_protection}, auto_detect={settings.auto_detect_headphones}; {echo_reason})"
+    )
+    print(
+        f"[INFO] Media auto-ducking: mode={settings.auto_duck_media}, "
+        f"duck_volume={settings.duck_volume_percent}%"
+    )
     print(f"[INFO] Live model: {settings.gemini_live_model} (voice={settings.gemini_live_voice})")
+    print(f"[INFO] Google Search grounding: {'enabled' if settings.enable_google_search else 'disabled'}")
     print(f"[INFO] Wake word: {settings.wake_word_model} (threshold={settings.wake_word_threshold})")
     print(f"[INFO] IPC socket: {settings.ipc_socket_path}")
     print(f"[INFO] Chrome bridge socket: {settings.chrome_bridge_socket_path} (backend={settings.browser_backend})")
@@ -324,8 +522,24 @@ def _cmd_check(settings: Settings) -> int:
         f"[{'OK' if bridge_status.get('connected') else 'INFO'}] Chrome Extension Bridge: "
         f"manifest_installed={bool(manifests)}, connected={bool(bridge_status.get('connected'))}"
     )
+
+    vision_backend = ScreenCaptureBackend(
+        chrome_bridge=bridge_proxy,
+        max_width=settings.vision_max_width,
+    )
+    vision_info = vision_backend.readiness()
+    print(
+        f"[{'OK' if (settings.enable_vision and vision_info['desktop_ready']) else 'INFO'}] Vision: "
+        f"enabled={settings.enable_vision}, desktop_backends={vision_info['desktop_backends']}, "
+        f"chrome_tab_ready={vision_info['chrome_bridge_connected']}, "
+        f"max_width={settings.vision_max_width}px, proactive_video={settings.enable_proactive_video}"
+    )
+
+    mem_store = MemoryStore(settings.memory_db_path)
+    print(f"[OK] Personal memory: {mem_store.count()} saved item(s) at {settings.memory_db_path}")
+
     print(f"[INFO] Allowed file dirs: {[str(p) for p in settings.allowed_dir_paths]}")
-    reg = build_default_registry(settings)
+    reg = build_default_registry(settings, memory_store=mem_store, vision_backend=vision_backend)
     print(f"[OK] Registered tools ({len(reg.list_names())}): {', '.join(reg.list_names())}")
     try:
         from ubuntu_gemini_app.tools.workspace import WorkspaceAuthManager
@@ -428,6 +642,41 @@ def _cmd_setup_hotkey() -> int:
     return 0
 
 
+def _cmd_memory(settings: Settings, args: argparse.Namespace) -> int:
+    store = MemoryStore(settings.memory_db_path)
+    action = getattr(args, "memory_action", None) or "list"
+    if action == "list":
+        category = getattr(args, "category", None)
+        items = store.recall(category=category, limit=100)
+        if not items:
+            print("No memories saved.")
+            return 0
+        for item in items:
+            print(f"[{item['category']}] {item['key']}: {item['value']}")
+        return 0
+    if action == "add":
+        rec = store.remember(
+            key=args.key,
+            value=args.value,
+            category=getattr(args, "category", "general") or "general",
+        )
+        print(f"Saved [{rec['category']}] {rec['key']}: {rec['value']}")
+        return 0
+    if action == "delete":
+        deleted = store.forget(args.key)
+        if deleted:
+            print(f"Deleted memory '{args.key.strip().lower()}'.")
+            return 0
+        print(f"Memory '{args.key}' not found.", file=sys.stderr)
+        return 1
+    if action == "clear":
+        removed = store.clear()
+        print(f"Cleared {removed} memory item(s).")
+        return 0
+    print(f"Unknown memory subcommand: {action}", file=sys.stderr)
+    return 2
+
+
 def cli(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -476,6 +725,18 @@ def cli(argv: list[str] | None = None) -> int:
     )
     browser_status_p.add_argument("--tabs", action="store_true", help="Also list open Chrome tabs")
 
+    mem_p = sub.add_parser("memory", help="Inspect or manage local persistent personal memories")
+    mem_sub = mem_p.add_subparsers(dest="memory_action", required=True)
+    mem_list = mem_sub.add_parser("list", help="List saved memories")
+    mem_list.add_argument("--category", default=None, help="Filter by category")
+    mem_add = mem_sub.add_parser("add", help="Add or update a personal memory")
+    mem_add.add_argument("key", help="Unique memory key (e.g. home_city)")
+    mem_add.add_argument("value", help="Memory value")
+    mem_add.add_argument("--category", default="general", help="Category (default: general)")
+    mem_del = mem_sub.add_parser("delete", help="Delete a memory by key")
+    mem_del.add_argument("key", help="Memory key to delete")
+    mem_sub.add_parser("clear", help="Delete all saved memories")
+
     chat_p = sub.add_parser("chat", help="Run a single interactive Gemini Live session now")
     chat_p.add_argument("--text", default=None, help="Optional initial text message to send")
 
@@ -499,6 +760,8 @@ def cli(argv: list[str] | None = None) -> int:
         return host_main(["--socket", str(settings.chrome_bridge_socket_path)])
     if command == "browser-status":
         return _cmd_browser_status(settings, list_tabs=bool(getattr(args, "tabs", False)))
+    if command == "memory":
+        return _cmd_memory(settings, args)
     if command == "launch":
         try:
             resp = send_ipc_command(settings.ipc_socket_path, "trigger")
@@ -537,16 +800,42 @@ def cli(argv: list[str] | None = None) -> int:
             )
             await audio.start()
             bridge_proxy = IPCChromeBridgeProxy(settings.ipc_socket_path)
-            reg = build_default_registry(settings, chrome_bridge=bridge_proxy)
+            mem_store = MemoryStore(settings.memory_db_path)
+            audio_env = AudioEnvironmentController()
+            effective_echo, _echo_reason = audio_env.resolve_echo_protection(
+                settings.echo_protection,
+                settings.auto_detect_headphones,
+            )
+            session_ref: list[GeminiLiveSession | None] = [None]
+
+            async def _send_chat_frame(jpeg_bytes: bytes) -> bool:
+                sess = session_ref[0]
+                return await sess.send_image_frame(jpeg_bytes) if sess is not None else False
+
+            reg = build_default_registry(
+                settings,
+                chrome_bridge=bridge_proxy,
+                memory_store=mem_store,
+                frame_sender=_send_chat_frame,
+                screen_share_controller=_SessionScreenShareProxy(lambda: session_ref[0]),
+            )
             session = GeminiLiveSession(
                 settings,
                 reg,
                 audio,
                 on_status=lambda ev: print(f"[{ev.state.value}] {ev.detail}"),
+                memory_store=mem_store,
+                echo_protection_override=effective_echo,
             )
+            session_ref[0] = session
             try:
+                audio_env.duck_other_streams(
+                    settings.auto_duck_media,
+                    settings.duck_volume_percent,
+                )
                 await session.run(initial_text=args.text)
             finally:
+                audio_env.restore_other_streams()
                 await audio.stop()
 
         asyncio.run(_run_chat())

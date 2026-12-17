@@ -44,6 +44,19 @@ class Settings(BaseSettings):
     inactivity_timeout_seconds: float = Field(
         default=25.0, alias="INACTIVITY_TIMEOUT_SECONDS", ge=5.0, le=115.0
     )
+    enable_google_search: bool = Field(default=True, alias="ENABLE_GOOGLE_SEARCH")
+
+    # Vision & screen sharing
+    enable_vision: bool = Field(default=True, alias="ENABLE_VISION")
+    enable_proactive_video: bool = Field(default=False, alias="ENABLE_PROACTIVE_VIDEO")
+    vision_max_width: int = Field(default=1280, alias="VISION_MAX_WIDTH", ge=320, le=2560)
+    screen_share_fps: float = Field(default=1.0, alias="SCREEN_SHARE_FPS", ge=0.2, le=2.0)
+
+    # Persistent personal memory
+    memory_db_path: Path = Field(
+        default=Path("~/.local/share/ubuntu-gemini-app/memory.db"),
+        alias="MEMORY_DB_PATH",
+    )
 
     # Wake word
     wake_word_model: str = Field(default="hey_jarvis", alias="WAKE_WORD_MODEL")
@@ -66,6 +79,11 @@ class Settings(BaseSettings):
     playback_echo_tail_seconds: float = Field(
         default=0.5, alias="PLAYBACK_ECHO_TAIL_SECONDS", ge=0.0, le=3.0
     )
+    auto_duck_media: Literal["off", "duck", "pause"] = Field(
+        default="duck", alias="AUTO_DUCK_MEDIA"
+    )
+    duck_volume_percent: int = Field(default=20, alias="DUCK_VOLUME_PERCENT", ge=0, le=100)
+    auto_detect_headphones: bool = Field(default=True, alias="AUTO_DETECT_HEADPHONES")
     input_sample_rate: int = 16000
     output_sample_rate: int = 24000
     frame_ms: int = 80
@@ -123,6 +141,7 @@ class Settings(BaseSettings):
         "google_oauth_token_path",
         "chrome_profile_dir",
         "mcp_config_path",
+        "memory_db_path",
         mode="before",
     )
     @classmethod

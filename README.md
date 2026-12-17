@@ -6,9 +6,14 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 
 - **Direct Real-Time Voice (`gemini-4-live` over `v1beta`):** Streams 16 kHz PCM audio in and 24 kHz PCM audio out over a single WebSocket—no slow STT → LLM → TTS waterfall.
 - **Zero-Cost Idle Standby:** Runs an offline **openWakeWord** ONNX model (`hey_jarvis` by default) locally; the Gemini Live WebSocket opens only when triggered and auto-sleeps after inactivity or *"goodbye"*.
-- **Speaker Echo Protection:** Pairs PipeWire WebRTC acoustic echo cancellation (`libpipewire-module-echo-cancel`) with a playback-aware RMS barge-in gate so speakers don't self-interrupt Gemini.
-- **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Mute`, `Stop`, `Restart`), and an optional floating GTK4 pill (`UI_MODE=pill`).
-- **59 Built-In Tools Across 4 Layers:**
+- **Speaker Echo Protection & Smart PipeWire Audio:** Pairs PipeWire WebRTC acoustic echo cancellation (`libpipewire-module-echo-cancel`) with a playback-aware RMS barge-in gate, automatically detects wired/Bluetooth headphones (`AUTO_DETECT_HEADPHONES=true`) to unlock zero-gate full-duplex mode, and automatically ducks (`AUTO_DUCK_MEDIA=duck`, `DUCK_VOLUME_PERCENT=20`) or pauses (`AUTO_DUCK_MEDIA=pause`) background music while you talk—restoring exact volumes on exit.
+- **Screen & Browser-Tab Vision:** Captures full Ubuntu Wayland desktop screenshots (via XDG Desktop Portal with `gnome-screenshot`/`grim` fallbacks) or the active Chrome / `web-to-app` tab via the Chrome Extension Bridge (`capture_screen`, `capture_browser_tab`), plus optional 1 FPS live screen sharing (`toggle_screen_share` or the Top Bar **Share Screen** menu item).
+- **Built-In Google Search Grounding:** Answers live weather, news, sports, docs, and web queries natively inside `gemini-4-live` (`ENABLE_GOOGLE_SEARCH=true`) without opening Chrome.
+- **Persistent Personal Memory:** Stores durable facts and preferences locally in a `0600`-permission SQLite database (`~/.local/share/ubuntu-gemini-app/memory.db`), injects recent memories into every session prompt, and exposes voice tools (`remember_fact`, `recall_memories`, `forget_memory`) plus `ubuntu-gemini-app memory` CLI commands.
+- **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Mute`, `Share Screen` / `Stop Screen Share`, `Stop`, `Restart`), and an optional floating GTK4 pill (`UI_MODE=pill`).
+- **65 Built-In Tools Across 6 Layers:**
+  - **Screen & Tab Vision:** On-demand desktop/tab visual inspection (`capture_screen`, `capture_browser_tab`) and periodic live screen sharing (`toggle_screen_share`).
+  - **Personal Memory:** Local SQLite cross-session memory (`remember_fact`, `recall_memories`, `forget_memory`).
   - **App Launcher & Window Closer:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching (`open_app`, `list_running_apps`, `close_app`, `close_all_apps`).
   - **Ubuntu System Controls:** Speaker volume/mute (`wpctl`), GNOME dark mode (`gsettings`), display brightness (GNOME D-Bus / `brightnessctl`), Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), MPRIS media playback (Spotify, Chrome/YouTube Music, VLC), and countdown timers (`notify-send`).
   - **Scoped Local Files & Wayland Clipboard:** Search, read, write, move, and delete files strictly within configured directories (`~/Documents`, `~/Downloads`, `~/Desktop`), plus `wl-paste` / `wl-copy`.
@@ -31,6 +36,8 @@ flowchart TD
     Gate --> Sys["Ubuntu Controls (wpctl, nmcli, D-Bus, MPRIS)"]
     Gate --> Files["Scoped Local Files & Wayland Clipboard"]
     Gate --> GWS["Google Workspace (Gmail, Cal, Drive, Docs, Tasks)"]
+    Gate --> Vision["Screen & Browser-Tab Vision (XDG Portal / Chrome Bridge)"]
+    Gate --> Memory["Local SQLite Personal Memory (0600)"]
     Gate --> Browser["Chrome MV3 Extension Bridge (Native Messaging / 0600 Unix Socket) + Native & MCP Adapters"]
 ```
 
@@ -40,8 +47,8 @@ Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app
 
 | Tier | Behavior | Examples |
 | :--- | :--- | :--- |
-| `READ` | Runs immediately | Check volume, search files/emails, list calendar events, read-only shell commands (`ls`, `df`, `git status`) |
-| `SAFE_MUTATE` | Runs immediately | Open or close apps/tabs (`open_app`, `close_app`, `close_all_apps`, `browser_close_tab`), adjust volume, toggle dark mode, create a Gmail draft, add a solo calendar event or task |
+| `READ` | Runs immediately | Check volume, search files/emails, list calendar events, capture screen/tab (`capture_screen`, `capture_browser_tab`), search memories (`recall_memories`), read-only shell commands (`ls`, `df`, `git status`) |
+| `SAFE_MUTATE` | Runs immediately | Open or close apps/tabs (`open_app`, `close_app`, `close_all_apps`, `browser_close_tab`), adjust volume, toggle dark mode, toggle screen sharing (`toggle_screen_share`), save/forget personal memories (`remember_fact`, `forget_memory`), create a Gmail draft, add a solo calendar event or task |
 | `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `gmail_send`, `gmail_send_draft`, `delete_file`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
 
 ## Requirements
@@ -146,6 +153,16 @@ risk_tier = "CONFIRM_REQUIRED"
 | `uv run ubuntu-gemini-app auth-google` | Run interactive Google Workspace OAuth2 sign-in |
 | `uv run ubuntu-gemini-app install-chrome-bridge` | Install Chrome Native Messaging host manifest for `chrome-extension/` |
 | `uv run ubuntu-gemini-app browser-status` | Check Chrome Extension Bridge connection (`--tabs` lists open Chrome/WebToApp tabs) |
+| `uv run ubuntu-gemini-app memory list [--category ...]` | List saved personal memories (optionally filtered by category) |
+| `uv run ubuntu-gemini-app memory add <key> <value> [--category general]` | Save or update a personal memory in the local SQLite store |
+| `uv run ubuntu-gemini-app memory delete <key>` | Delete a saved memory by key |
+| `uv run ubuntu-gemini-app memory clear` | Remove all saved personal memories |
+
+## Vision, Screen Sharing & Smart Audio
+
+- **Ask about your screen or active tab:** Say *"What's this error on my screen?"* (uses `capture_screen`) or *"Summarize the chart in my Chrome tab"* (uses `capture_browser_tab`). Screenshots are resized to `VISION_MAX_WIDTH` (default `1280` px) JPEG quality `75` and streamed directly to `gemini-4-live`.
+- **Continuous screen sharing:** Say *"Share my screen"* (`toggle_screen_share`) or click **Share Screen** / **Stop Screen Share** in the Ubuntu Top Bar menu to stream periodic frames (`SCREEN_SHARE_FPS`, default `1.0` FPS). Screen sharing stops automatically when the conversation ends.
+- **Smart PipeWire Audio:** When `AUTO_DETECT_HEADPHONES=true` and `ECHO_PROTECTION=auto`, wired headphones and Bluetooth headsets automatically switch the session to full-duplex (`off`) while laptop speakers keep PipeWire AEC + RMS gating. Background apps (Spotify, Chrome, etc.) are automatically ducked to `DUCK_VOLUME_PERCENT` (`20%`)—or paused via MPRIS when `AUTO_DUCK_MEDIA=pause`—and restored cleanly when the session ends.
 
 ## Key Environment Variables (`.env`)
 
@@ -155,8 +172,17 @@ See [`.env.example`](.env.example) for the complete list:
 - `GEMINI_LIVE_MODEL` — Default `gemini-4-live`.
 - `GEMINI_LIVE_VOICE` — Prebuilt voice name (default `Kore`).
 - `GEMINI_THINKING_LEVEL` — `minimal` (fast default), `low`, `medium`, or `high`.
+- `ENABLE_GOOGLE_SEARCH` — Enable built-in Google Search grounding in Live sessions (default `true`).
+- `ENABLE_VISION` — Enable `capture_screen`, `capture_browser_tab`, and `toggle_screen_share` tools (default `true`).
+- `ENABLE_PROACTIVE_VIDEO` — Allow Gemini to comment proactively on visual changes during screen sharing (default `false`).
+- `VISION_MAX_WIDTH` — Max screenshot width in pixels before JPEG streaming (`320`–`2560`, default `1280`).
+- `SCREEN_SHARE_FPS` — Frame rate for continuous screen sharing (`0.2`–`2.0`, default `1.0`).
+- `MEMORY_DB_PATH` — Local SQLite database path for personal memory (default `~/.local/share/ubuntu-gemini-app/memory.db`, `0600` permissions).
 - `WAKE_WORD_MODEL` — Default `hey_jarvis` (or path to a custom `.onnx` model).
 - `ECHO_PROTECTION` — `auto` (PipeWire AEC + RMS barge-in gate for speakers), `half_duplex` (strict mic mute while speaking), or `off` (full-duplex for headphones).
+- `AUTO_DETECT_HEADPHONES` — Automatically use full-duplex (`off`) when headphones/Bluetooth headsets are active and `ECHO_PROTECTION=auto` (default `true`).
+- `AUTO_DUCK_MEDIA` — `duck` (lower non-agent PipeWire streams, default), `pause` (pause active MPRIS players), or `off`.
+- `DUCK_VOLUME_PERCENT` — Target volume percentage (`0`–`100`, default `20`) when `AUTO_DUCK_MEDIA=duck`.
 - `UI_MODE` — `topbar` (Ubuntu Top Bar indicator, default, no Dock window) or `pill` (floating GTK4 pill).
 - `BROWSER_BACKEND` — `auto` (live Chrome Extension Bridge, default — never spawns an isolated Chrome window), `extension` (strictly extension bridge), or `cdp` (isolated Playwright/CDP Chrome profile).
 - `ALLOWED_DIRS` — Colon-separated directories accessible to file tools (default `~/Documents:~/Downloads:~/Desktop`).
@@ -172,4 +198,5 @@ uv run pytest -v
 - Never commit `.env` or OAuth JSON/token files (all are excluded in [`.gitignore`](.gitignore)).
 - Local file tools strictly resolve symlinks and reject any path outside `ALLOWED_DIRS`.
 - The Chrome Extension Bridge communicates strictly via Chrome Native Messaging (authenticated by extension ID) and a user-only `0600` Unix domain socket in `$XDG_RUNTIME_DIR` — no TCP port is opened, password input values are never read, and high-impact clicks/submissions/JS evaluations require spoken confirmation.
+- Local personal memory is stored solely on disk at `~/.local/share/ubuntu-gemini-app/memory.db` inside a `0700` directory with `0600` file permissions and can be inspected or cleared anytime via `ubuntu-gemini-app memory`.
 - Google OAuth refresh tokens are stored in GNOME Keyring (Secret Service) with a `0600` fallback file.

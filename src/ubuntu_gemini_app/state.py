@@ -27,6 +27,7 @@ class StatusEvent:
     pending_token: str | None = None
     pending_summary: str | None = None
     muted: bool = False
+    screen_sharing: bool = False
     timestamp: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
