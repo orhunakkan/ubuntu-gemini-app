@@ -66,6 +66,7 @@ class GeminiLiveSession:
         clock: Callable[[], float] = time.monotonic,
         memory_store: Any | None = None,
         transcript_store: Any | None = None,
+        routine_manager: Any | None = None,
         prior_turns: list[dict[str, Any]] | None = None,
         echo_protection_override: str | None = None,
     ) -> None:
@@ -77,6 +78,7 @@ class GeminiLiveSession:
         self._clock = clock
         self._memory_store = memory_store
         self._transcript_store = transcript_store
+        self._routine_manager = routine_manager
         self._prior_turns: list[dict[str, Any]] = list(prior_turns or [])
         self._prior_turns_injected = False
         self._history_session_id: str | None = None
@@ -148,10 +150,33 @@ class GeminiLiveSession:
             except Exception as exc:
                 logger.warning("Failed loading memories for system prompt: %s", exc)
 
+        routines_block = ""
+        if self._routine_manager is not None:
+            try:
+                routines_block = self._routine_manager.format_for_prompt()
+            except Exception as exc:
+                logger.warning("Failed loading routines for system prompt: %s", exc)
+        elif self.registry.get("run_routine") is not None:
+            try:
+                from ubuntu_gemini_app.tools.routines import RoutineManager
+
+                routines_block = RoutineManager(
+                    self.settings.mcp_config_path, self.registry
+                ).format_for_prompt()
+            except Exception as exc:
+                logger.warning("Failed loading default routines for system prompt: %s", exc)
+
         kwargs: dict[str, Any] = {
             "response_modalities": [types.Modality.AUDIO],
             "system_instruction": types.Content(
-                parts=[types.Part(text=build_system_prompt(memory_block=memory_block))]
+                parts=[
+                    types.Part(
+                        text=build_system_prompt(
+                            memory_block=memory_block,
+                            routines_block=routines_block,
+                        )
+                    )
+                ]
             ),
             "input_audio_transcription": types.AudioTranscriptionConfig(),
             "output_audio_transcription": types.AudioTranscriptionConfig(),
@@ -276,6 +301,17 @@ class GeminiLiveSession:
             )
         await self._live_session.send_realtime_input(text=notice)
         self._touch()
+
+    async def inject_system_alert(self, text: str) -> bool:
+        """Inject a proactive alert into the active Live session if connected."""
+        if self._live_session is None:
+            return False
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False
+        await self._live_session.send_realtime_input(text=f"[System Alert] {cleaned}")
+        self._touch()
+        return True
 
     def request_stop(self) -> None:
         """Signal the active Live session to close cleanly."""

@@ -161,6 +161,36 @@ class Settings(BaseSettings):
         alias="MCP_CONFIG_PATH",
     )
 
+    # Proactive spoken alerts, persistent reminders & calendar heads-up
+    reminders_path: Path = Field(
+        default=Path("~/.local/share/ubuntu-gemini-app/reminders.json"),
+        alias="REMINDERS_PATH",
+    )
+    proactive_spoken_alerts: bool = Field(
+        default=True,
+        alias="PROACTIVE_SPOKEN_ALERTS",
+    )
+    proactive_respect_dnd: bool = Field(
+        default=True,
+        alias="PROACTIVE_RESPECT_DND",
+    )
+    proactive_calendar_alerts: bool = Field(
+        default=True,
+        alias="PROACTIVE_CALENDAR_ALERTS",
+    )
+    calendar_alert_lead_minutes: int = Field(
+        default=5,
+        alias="CALENDAR_ALERT_LEAD_MINUTES",
+        ge=1,
+        le=60,
+    )
+    calendar_poll_interval_seconds: float = Field(
+        default=120.0,
+        alias="CALENDAR_POLL_INTERVAL_SECONDS",
+        ge=15.0,
+        le=900.0,
+    )
+
     @field_validator(
         "ipc_socket_path",
         "chrome_bridge_socket_path",
@@ -170,6 +200,7 @@ class Settings(BaseSettings):
         "mcp_config_path",
         "memory_db_path",
         "history_db_path",
+        "reminders_path",
         mode="before",
     )
     @classmethod

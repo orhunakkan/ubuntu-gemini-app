@@ -5,7 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 
 
-def build_system_prompt(user_name: str | None = None, memory_block: str = "") -> str:
+def build_system_prompt(
+    user_name: str | None = None,
+    memory_block: str = "",
+    routines_block: str = "",
+) -> str:
     """Build concise, voice-first system instructions with strict tool routing and safety rules."""
     now_str = datetime.now().astimezone().strftime("%A, %B %d, %Y at %I:%M %p %Z")
     greeting_hint = f"The user's name is {user_name}. " if user_name else ""
@@ -36,6 +40,12 @@ def build_system_prompt(user_name: str | None = None, memory_block: str = "") ->
         "search saved facts; and call `forget_memory` when the user asks you to forget something.\n"
         "- Conversation history: Call `get_recent_transcript` when the user asks what you just "
         "talked about or asks to repeat a link, command, or answer from an earlier conversation.\n"
+        "- Voice routines (macros): Call `run_routine` immediately when the user asks to run a "
+        "routine or says one of its trigger phrases (e.g. 'focus mode', 'morning briefing', 'end of day'). "
+        "Use `list_routines`, `create_routine`, and `delete_routine` to inspect or manage routines.\n"
+        "- Persistent reminders & timers: Use `set_reminder`, `list_reminders`, and `cancel_reminder` "
+        "for scheduled reminders that survive restarts and speak aloud when due; use `set_timer`, "
+        "`list_timers`, and `cancel_timer` for quick countdown timers.\n"
         "- Google Workspace (Gmail, Calendar, Drive, Docs, Tasks): ALWAYS use the background API "
         "tools (`gmail_*`, `calendar_*`, `drive_search`, `docs_*`, `tasks_*`) first. Only use "
         "`browser_*` on those apps if the user explicitly asks to view, focus, or click inside the "
@@ -76,4 +86,7 @@ def build_system_prompt(user_name: str | None = None, memory_block: str = "") ->
     cleaned_memory = (memory_block or "").strip()
     if cleaned_memory:
         base += f"\nUser Memory & Preferences:\n{cleaned_memory}\n"
+    cleaned_routines = (routines_block or "").strip()
+    if cleaned_routines:
+        base += f"\nAvailable Voice Routines (call `run_routine` when triggered):\n{cleaned_routines}\n"
     return base

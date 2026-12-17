@@ -28,6 +28,11 @@ from ubuntu_gemini_app.history import HistoryPlugin, TranscriptStore
 from ubuntu_gemini_app.live.dictation import DictationSession
 from ubuntu_gemini_app.live.session import GeminiLiveSession
 from ubuntu_gemini_app.memory import MemoryPlugin, MemoryStore
+from ubuntu_gemini_app.proactive import (
+    ProactiveAnnouncementManager,
+    RemindersPlugin,
+    ReminderStore,
+)
 from ubuntu_gemini_app.safety.gate import SafetyGate
 from ubuntu_gemini_app.state import AgentState, StatusEvent
 from ubuntu_gemini_app.tools.chrome_bridge import (
@@ -41,6 +46,7 @@ from ubuntu_gemini_app.tools.chrome_bridge import (
     install_native_messaging_manifests,
 )
 from ubuntu_gemini_app.tools.registry import ToolRegistry
+from ubuntu_gemini_app.tools.routines import RoutineManager, RoutinesPlugin
 from ubuntu_gemini_app.tools.vision import (
     ScreenCaptureBackend,
     ScreenCaptureError,
@@ -83,6 +89,9 @@ def build_default_registry(
     vision_backend: ScreenCaptureBackend | None = None,
     frame_sender: Callable[[bytes], Awaitable[bool]] | None = None,
     screen_share_controller: Any | None = None,
+    on_timer_done: Callable[[str], Any] | None = None,
+    reminder_store: ReminderStore | None = None,
+    routine_manager: RoutineManager | None = None,
 ) -> ToolRegistry:
     """Create the ToolRegistry with SafetyGate and all available tool plugins."""
     gate = SafetyGate(
@@ -125,9 +134,11 @@ def build_default_registry(
         pass
 
     try:
-        from ubuntu_gemini_app.tools.system import UbuntuSystemPlugin
+        from ubuntu_gemini_app.tools.system import UbuntuSystemController, UbuntuSystemPlugin
 
-        registry.register_plugin(UbuntuSystemPlugin())
+        registry.register_plugin(
+            UbuntuSystemPlugin(controller=UbuntuSystemController(on_timer_done=on_timer_done))
+        )
     except ImportError:
         pass
 
@@ -168,6 +179,14 @@ def build_default_registry(
     except ImportError:
         pass
 
+    # Persistent spoken reminders plugin
+    rem_store = reminder_store or ReminderStore(settings.reminders_path)
+    registry.register_plugin(RemindersPlugin(rem_store))
+
+    # Declarative voice routines plugin (registered last so it can inspect all tools)
+    r_mgr = routine_manager or RoutineManager(settings.mcp_config_path, registry)
+    registry.register_plugin(RoutinesPlugin(r_mgr))
+
     return registry
 
 
@@ -205,6 +224,13 @@ class VoiceAgentDaemon:
         self._pending_dictation = False
         self._companion_proc: asyncio.subprocess.Process | None = None
         self._last_companion_launch_at: float = 0.0
+        self._reminder_store = ReminderStore(settings.reminders_path)
+        self._proactive = ProactiveAnnouncementManager(
+            settings,
+            get_audio=lambda: self._audio,
+            get_active_session=lambda: self._active_session,
+            reminder_store=self._reminder_store,
+        )
         self._registry = build_default_registry(
             settings,
             chrome_bridge=self._chrome_bridge,
@@ -213,7 +239,12 @@ class VoiceAgentDaemon:
             vision_backend=self._vision_backend,
             frame_sender=self._send_live_frame,
             screen_share_controller=_SessionScreenShareProxy(lambda: self._active_session),
+            on_timer_done=lambda label: self._proactive.announce(
+                "Timer Complete", f"Your timer {label} is done."
+            ),
+            reminder_store=self._reminder_store,
         )
+        self._routine_manager = RoutineManager(settings.mcp_config_path, self._registry)
         self._mcp_bridge = None
 
     async def _send_live_frame(self, jpeg_bytes: bytes) -> bool:
@@ -557,6 +588,10 @@ class VoiceAgentDaemon:
             )
         )
 
+        proactive_task = asyncio.create_task(
+            self._proactive.run_background_loops(self._stop_event)
+        )
+
         try:
             while not self._stop_event.is_set():
                 await self._wait_for_wake(detector)
@@ -643,6 +678,7 @@ class VoiceAgentDaemon:
                     on_status=self._on_status,
                     memory_store=self._memory_store,
                     transcript_store=self._transcript_store,
+                    routine_manager=self._routine_manager,
                     prior_turns=prior_turns,
                     echo_protection_override=effective_echo,
                 )
@@ -664,6 +700,9 @@ class VoiceAgentDaemon:
                     if detector is not None:
                         detector.reset()
         finally:
+            proactive_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await proactive_task
             if self._mcp_bridge is not None:
                 with contextlib.suppress(Exception):
                     await self._mcp_bridge.close()
@@ -798,6 +837,19 @@ def _cmd_check(settings: Settings) -> int:
         memory_store=mem_store,
         transcript_store=hist_store,
         vision_backend=vision_backend,
+    )
+    routine_mgr = RoutineManager(settings.mcp_config_path, reg)
+    routines = routine_mgr.load_routines()
+    rem_store = ReminderStore(settings.reminders_path)
+    pending_rems = rem_store.list_pending()
+    print(
+        f"[OK] Voice routines: {len(routines)} available ({', '.join(sorted(routines.keys()))}) "
+        f"[config={settings.mcp_config_path}]"
+    )
+    print(
+        f"[OK] Proactive alerts & reminders: {len(pending_rems)} pending at {settings.reminders_path} "
+        f"(spoken={settings.proactive_spoken_alerts}, respect_dnd={settings.proactive_respect_dnd}, "
+        f"calendar_alerts={settings.proactive_calendar_alerts}, lead={settings.calendar_alert_lead_minutes}m)"
     )
     print(f"[OK] Registered tools ({len(reg.list_names())}): {', '.join(reg.list_names())}")
     try:
@@ -1017,6 +1069,71 @@ def _cmd_memory(settings: Settings, args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_routines(settings: Settings, args: argparse.Namespace) -> int:
+    reg = build_default_registry(settings)
+    manager = RoutineManager(settings.mcp_config_path, reg)
+    action = getattr(args, "routines_action", None) or "list"
+    if action == "list":
+        routines = manager.load_routines()
+        for slug in sorted(routines.keys()):
+            r = routines[slug]
+            origin = "built-in" if r.builtin else "custom"
+            triggers = ", ".join(r.triggers)
+            print(
+                f"{r.slug}  [{origin}]  {r.name} ({len(r.steps)} steps)"
+                + (f"  triggers: {triggers}" if triggers else "")
+            )
+            if r.description:
+                print(f"    {r.description}")
+        return 0
+    if action == "run":
+        result = asyncio.run(manager.run_routine(args.slug))
+        print(json.dumps(result, indent=2, default=str))
+        return 0 if result.get("status") == "ok" else 1
+    print(f"Unknown routines subcommand: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_reminders(settings: Settings, args: argparse.Namespace) -> int:
+    store = ReminderStore(settings.reminders_path)
+    plugin = RemindersPlugin(store)
+    action = getattr(args, "reminders_action", None) or "list"
+    if action == "list":
+        res = plugin.list_reminders()
+        items = res.get("reminders", [])
+        if not items:
+            print("No pending reminders.")
+            return 0
+        for item in items:
+            due_str = datetime.fromtimestamp(item["due_at"]).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"{item['id']}  [{due_str}]  {item['message']}")
+        return 0
+    if action == "add":
+        res = plugin.set_reminder(
+            message=args.message,
+            in_minutes=getattr(args, "in_minutes", None),
+            at_iso=getattr(args, "at_iso", None),
+        )
+        if res.get("status") == "ok":
+            due_str = datetime.fromtimestamp(res["due_at"]).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"Scheduled {res['reminder_id']} for {due_str}: {res['message']}")
+            return 0
+        print(res.get("error", "Failed to schedule reminder."), file=sys.stderr)
+        return 1
+    if action == "cancel":
+        res = plugin.cancel_reminder(getattr(args, "id", None))
+        if res.get("status") == "cancelled":
+            print(f"Cancelled {res['reminder_id']}: {res['message']}")
+            return 0
+        if res.get("status") == "noop":
+            print(res.get("message", "No pending reminders."))
+            return 0
+        print(res.get("error", "Failed to cancel reminder."), file=sys.stderr)
+        return 1
+    print(f"Unknown reminders subcommand: {action}", file=sys.stderr)
+    return 2
+
+
 def cli(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1091,6 +1208,31 @@ def cli(argv: list[str] | None = None) -> int:
     mem_del.add_argument("key", help="Memory key to delete")
     mem_sub.add_parser("clear", help="Delete all saved memories")
 
+    routines_p = sub.add_parser("routines", help="List or run declarative voice routines (macros)")
+    routines_sub = routines_p.add_subparsers(dest="routines_action", required=True)
+    routines_sub.add_parser("list", help="List built-in and custom routines")
+    routines_run = routines_sub.add_parser("run", help="Run a routine by slug or name")
+    routines_run.add_argument("slug", help="Routine slug or trigger phrase (e.g. focus_mode)")
+
+    reminders_p = sub.add_parser("reminders", help="Manage persistent spoken reminders")
+    reminders_sub = reminders_p.add_subparsers(dest="reminders_action", required=True)
+    reminders_sub.add_parser("list", help="List pending reminders")
+    rem_add = reminders_sub.add_parser("add", help="Schedule a new persistent reminder")
+    rem_add.add_argument("message", help="Reminder message to announce when due")
+    rem_add.add_argument(
+        "--in-minutes",
+        type=float,
+        default=None,
+        help="Minutes from now until the reminder fires",
+    )
+    rem_add.add_argument(
+        "--at-iso",
+        default=None,
+        help="ISO-8601 local or UTC datetime (e.g. 2026-12-17T15:30:00)",
+    )
+    rem_cancel = reminders_sub.add_parser("cancel", help="Cancel a pending reminder")
+    rem_cancel.add_argument("id", nargs="?", default=None, help="Optional reminder ID (defaults to latest)")
+
     chat_p = sub.add_parser("chat", help="Run a single interactive Gemini Live session now")
     chat_p.add_argument("--text", default=None, help="Optional initial text message to send")
 
@@ -1118,6 +1260,10 @@ def cli(argv: list[str] | None = None) -> int:
         return _cmd_browser_status(settings, list_tabs=bool(getattr(args, "tabs", False)))
     if command == "memory":
         return _cmd_memory(settings, args)
+    if command == "routines":
+        return _cmd_routines(settings, args)
+    if command == "reminders":
+        return _cmd_reminders(settings, args)
     if command == "history":
         return _cmd_history(settings, args)
     if command == "continue":

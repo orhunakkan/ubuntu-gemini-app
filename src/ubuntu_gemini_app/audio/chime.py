@@ -12,6 +12,7 @@ class ChimeKind(str, Enum):
     CONFIRM = "confirm"
     ERROR = "error"
     TIMER = "timer"
+    REMINDER = "reminder"
 
 
 _CHIME_PATTERNS: dict[ChimeKind, list[tuple[float, float]]] = {
@@ -21,6 +22,7 @@ _CHIME_PATTERNS: dict[ChimeKind, list[tuple[float, float]]] = {
     ChimeKind.CONFIRM: [(587.33, 0.07), (587.33, 0.07), (880.0, 0.12)],
     ChimeKind.ERROR: [(330.0, 0.11), (261.63, 0.15)],
     ChimeKind.TIMER: [(783.99, 0.12), (987.77, 0.12), (1174.66, 0.22)],
+    ChimeKind.REMINDER: [(659.25, 0.11), (880.0, 0.18)],
 }
 
 

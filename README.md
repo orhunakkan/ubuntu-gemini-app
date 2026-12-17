@@ -14,7 +14,10 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 - **GTK4 + Libadwaita Companion Activity Window & Visual SafetyGate:** Open **Open Activity & Captions** from the Ubuntu Top Bar (or automatically when `AUTO_SHOW_CONFIRM_CARD=true` and a confirmation is pending) to view live captions, click one-click **Open** / **Copy** chips for URLs, code snippets, and file paths, browse recent history, and click **Approve** or **Cancel** directly on pending `SafetyGate` actions (synced immediately back to the active Live session).
 - **Voice Dictation ("Polish & Paste"):** Powered by `gemini-transcribe-live-1` in `SMART` mode for crisp, filler-free dictation into any Ubuntu app via `ubuntu-gemini-app dictate` (or `Super+Shift+D`), copying to Wayland clipboard (`wl-copy`) with a desktop notification—or optionally typing via `ydotool`/`wtype` (`DICTATION_DELIVERY=type`) with automatic clipboard fallback.
 - **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Continue Last Chat`, `Dictate Text`, `Open Activity & Captions`, `Mute`, `Share Screen` / `Stop Screen Share`, `Stop`, `Restart`, plus quick **✓ Approve** / **✕ Cancel** items whenever a confirmation is active), and an optional floating GTK4 pill (`UI_MODE=pill`).
-- **83 Built-In Tools Across 6 Layers:**
+- **Configurable Voice Routines (Macros):** Define multi-step voice macros in `~/.config/ubuntu-gemini-app/config.toml` under `[routines.<slug>]` (coexisting cleanly with `[mcp_servers.*]`), or use the 3 built-in defaults (`focus_mode`, `morning_briefing`, `end_of_day`). `run_routine` aggregates `SafetyGate` risk across every step—staging a single combined confirmation token whenever any step is `CONFIRM_REQUIRED`—and skips unavailable/unconfigured tools gracefully.
+- **Proactive Spoken Reminders, Timers & Meeting Heads-Up:** Persistent reminders (`~/.local/share/ubuntu-gemini-app/reminders.json`, `0600` permissions) survive daemon restarts, finished timers speak aloud, and an optional Google Calendar watcher announces meetings starting within `CALENDAR_ALERT_LEAD_MINUTES` (default `5` min) once per event—at zero idle WebSocket cost, routing into an active Live session when talking and respecting Mute and GNOME Do Not Disturb (`PROACTIVE_RESPECT_DND=true`).
+- **90 Built-In Tools Across 7 Layers:**
+  - **Voice Routines & Persistent Reminders:** Declarative multi-step macros (`list_routines`, `run_routine`, `create_routine`, `delete_routine`) and restart-safe spoken reminders (`set_reminder`, `list_reminders`, `cancel_reminder`).
   - **Screen & Tab Vision:** On-demand desktop/tab visual inspection (`capture_screen`, `capture_browser_tab`) and periodic live screen sharing (`toggle_screen_share`).
   - **Personal Memory & Transcript History:** Local SQLite cross-session memory (`remember_fact`, `recall_memories`, `forget_memory`) and recent conversation transcript lookup (`get_recent_transcript`).
   - **App Launcher & Window / Workspace Control:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching (`open_app`, `list_running_apps`, `close_app`, `close_all_apps`), plus multi-backend GNOME Wayland (`window-calls` D-Bus) / X11 (`wmctrl`) window & workspace controls (`get_workspace_info`, `list_windows`, `focus_window`, `minimize_window`, `switch_workspace`, `move_window_to_workspace`).
@@ -50,9 +53,9 @@ Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app
 
 | Tier | Behavior | Examples |
 | :--- | :--- | :--- |
-| `READ` | Runs immediately | Check volume, list audio devices (`list_audio_devices`), check Do Not Disturb / power & battery (`get_do_not_disturb`, `get_power_status`), inspect windows/workspaces (`list_windows`, `get_workspace_info`), list trash (`list_trash`), search files/emails, list calendar events, capture screen/tab (`capture_screen`, `capture_browser_tab`), search memories (`recall_memories`), read-only shell commands (`ls`, `df`, `git status`) |
-| `SAFE_MUTATE` | Runs immediately | Open or close apps/tabs (`open_app`, `close_app`, `close_all_apps`, `browser_close_tab`), switch audio output/input (`set_audio_device`), toggle Do Not Disturb / Night Light / dark mode / power profile / lock screen, focus/minimize windows or switch workspaces, restore trashed files (`restore_trashed_file`), adjust volume, toggle screen sharing (`toggle_screen_share`), save/forget personal memories (`remember_fact`, `forget_memory`), create a Gmail draft, add a solo calendar event or task |
-| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `system_power_action` (`suspend` / `reboot` / `poweroff`), `delete_file` (moves to XDG Trash by default, or permanently unlinks when `permanent=true`), `gmail_send`, `gmail_send_draft`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
+| `READ` | Runs immediately | Check volume, list audio devices (`list_audio_devices`), check Do Not Disturb / power & battery (`get_do_not_disturb`, `get_power_status`), inspect windows/workspaces (`list_windows`, `get_workspace_info`), list trash (`list_trash`), list routines/reminders (`list_routines`, `list_reminders`), read-only routines, search files/emails, list calendar events, capture screen/tab (`capture_screen`, `capture_browser_tab`), search memories (`recall_memories`), read-only shell commands (`ls`, `df`, `git status`) |
+| `SAFE_MUTATE` | Runs immediately | Open or close apps/tabs (`open_app`, `close_app`, `close_all_apps`, `browser_close_tab`), switch audio output/input (`set_audio_device`), toggle Do Not Disturb / Night Light / dark mode / power profile / lock screen, focus/minimize windows or switch workspaces, restore trashed files (`restore_trashed_file`), create routines (`create_routine`), run safe routines (`run_routine`), schedule/cancel reminders (`set_reminder`, `cancel_reminder`), adjust volume, toggle screen sharing (`toggle_screen_share`), save/forget personal memories (`remember_fact`, `forget_memory`), create a Gmail draft, add a solo calendar event or task |
+| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `system_power_action` (`suspend` / `reboot` / `poweroff`), `delete_routine`, any `run_routine` containing a `CONFIRM_REQUIRED` step (combined into one confirmation), `delete_file` (moves to XDG Trash by default, or permanently unlinks when `permanent=true`), `gmail_send`, `gmail_send_draft`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
 
 ## Requirements
 
@@ -140,14 +143,41 @@ In *Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts*
    uv run ubuntu-gemini-app auth-google
    ```
 
-### Optional Local MCP Servers
-Create `~/.config/ubuntu-gemini-app/config.toml` to expose any stdio MCP server's tools to the voice agent:
+### Optional Local MCP Servers & Custom Voice Routines
+Use `~/.config/ubuntu-gemini-app/config.toml` to configure local stdio MCP servers and custom multi-step voice routines (macros) side by side:
 ```toml
 [mcp_servers.example]
 command = "npx"
 args = ["-y", "@example/some-mcp-server"]
 risk_tier = "CONFIRM_REQUIRED"
+
+[routines.coding_setup]
+name = "Coding Setup"
+description = "Enable dark mode, turn on Do Not Disturb, and open VS Code."
+triggers = ["coding setup", "time to code"]
+speak_summary = "Coding setup is ready."
+
+[[routines.coding_setup.steps]]
+tool = "set_dark_mode"
+args = { enabled = true }
+
+[[routines.coding_setup.steps]]
+tool = "set_do_not_disturb"
+args = { enabled = true }
+
+[[routines.coding_setup.steps]]
+tool = "open_app"
+args = { name = "Visual Studio Code" }
 ```
+
+Three built-in routines are always available (and can be overridden by defining the same slug in `config.toml`):
+- **`focus_mode`** (*"focus mode"*, *"deep work"*): Pauses media (`media_control`), enables GNOME Do Not Disturb (`set_do_not_disturb`), and starts a 45-minute Focus Session timer (`set_timer`).
+- **`morning_briefing`** (*"morning briefing"*, *"start my day"*): Checks upcoming Google Calendar events (`calendar_list_events`), unread Gmail messages (`gmail_search`), and open Google Tasks (`tasks_list`).
+- **`end_of_day`** (*"end of day"*, *"wrap up"*): Lists running apps (`list_running_apps`), pending tasks (`tasks_list`), and active timers (`list_timers`).
+
+### Proactive Spoken Reminders, Timers & Meeting Heads-Up
+- **Persistent Reminders:** Ask Gemini *"Remind me in 20 minutes to check the oven"* or *"Remind me at 3:30 PM to call Alex"* (or run `ubuntu-gemini-app reminders add "..." --in-minutes 20`). Reminders are stored atomically with `0600` permissions in `~/.local/share/ubuntu-gemini-app/reminders.json` and survive daemon restarts.
+- **Zero-Cost Spoken Alerts:** When a timer finishes, a reminder is due, or a Google Calendar meeting is starting within `CALENDAR_ALERT_LEAD_MINUTES` (default `5` minutes), the daemon always sends a `notify-send` notification. If a Live session is active, it injects `[System Alert]` into the ongoing conversation; when idle and unmuted (and GNOME Do Not Disturb is off when `PROACTIVE_RESPECT_DND=true`), it plays a gentle reminder chime and opens a short-lived `gemini-4-live` turn to speak the alert before closing immediately.
 
 ## CLI Commands
 
@@ -173,6 +203,11 @@ risk_tier = "CONFIRM_REQUIRED"
 | `uv run ubuntu-gemini-app memory add <key> <value> [--category general]` | Save or update a personal memory in the local SQLite store |
 | `uv run ubuntu-gemini-app memory delete <key>` | Delete a saved memory by key |
 | `uv run ubuntu-gemini-app memory clear` | Remove all saved personal memories |
+| `uv run ubuntu-gemini-app routines list` | List built-in and custom voice routines from `config.toml` |
+| `uv run ubuntu-gemini-app routines run <slug>` | Execute a routine directly by slug or name |
+| `uv run ubuntu-gemini-app reminders list` | List all pending persistent reminders |
+| `uv run ubuntu-gemini-app reminders add <message> --in-minutes <N>` | Schedule a persistent reminder (`--at-iso` also supported) |
+| `uv run ubuntu-gemini-app reminders cancel [id]` | Cancel a pending reminder by ID (or latest if omitted) |
 
 ## Companion Window, Visual Confirmation & Voice Dictation
 
@@ -218,6 +253,12 @@ See [`.env.example`](.env.example) for the complete list:
 - `UI_MODE` — `topbar` (Ubuntu Top Bar indicator, default, no Dock window) or `pill` (floating GTK4 pill).
 - `BROWSER_BACKEND` — `auto` (live Chrome Extension Bridge, default — never spawns an isolated Chrome window), `extension` (strictly extension bridge), or `cdp` (isolated Playwright/CDP Chrome profile).
 - `ALLOWED_DIRS` — Colon-separated directories accessible to file tools (default `~/Documents:~/Downloads:~/Desktop`).
+- `REMINDERS_PATH` — JSON file path for persistent reminders (default `~/.local/share/ubuntu-gemini-app/reminders.json`, `0600` permissions).
+- `PROACTIVE_SPOKEN_ALERTS` — Speak finished timers, due reminders, and meeting heads-ups via a short-lived Live turn when idle (default `true`).
+- `PROACTIVE_RESPECT_DND` — Skip spoken audio and send desktop notification only when GNOME Do Not Disturb is active (default `true`).
+- `PROACTIVE_CALENDAR_ALERTS` — Poll Google Calendar in the background for upcoming meeting heads-ups when Workspace OAuth is signed in (default `true`).
+- `CALENDAR_ALERT_LEAD_MINUTES` — Announce meetings starting within this many minutes (`1`–`60`, default `5`).
+- `CALENDAR_POLL_INTERVAL_SECONDS` — Background Google Calendar poll interval in seconds (`15`–`900`, default `120`).
 
 ## Running Tests
 
