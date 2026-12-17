@@ -283,7 +283,9 @@ def test_live_config_matches_gemini_4_live_sdk_requirements() -> None:
     assert cfg.context_window_compression is not None
     assert cfg.enable_affective_dialog is None
     assert cfg.thinking_config is None  # minimal omits thinking_config for fast default mode
-    assert cfg.tools is not None and len(cfg.tools) == 1
+    assert cfg.tools is not None and len(cfg.tools) == 2
+    assert any(t.function_declarations for t in cfg.tools)
+    assert any(t.google_search is not None for t in cfg.tools)
 
 
 async def test_live_session_audio_barge_in_and_tool_calling() -> None:

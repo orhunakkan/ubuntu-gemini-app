@@ -5,11 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 
 
-def build_system_prompt(user_name: str | None = None) -> str:
+def build_system_prompt(user_name: str | None = None, memory_block: str = "") -> str:
     """Build concise, voice-first system instructions with strict tool routing and safety rules."""
     now_str = datetime.now().astimezone().strftime("%A, %B %d, %Y at %I:%M %p %Z")
     greeting_hint = f"The user's name is {user_name}. " if user_name else ""
-    return (
+    base = (
         "You are a fast, natural, hands-free voice assistant running locally on the user's "
         "Ubuntu 26.04 GNOME desktop. "
         f"{greeting_hint}"
@@ -24,6 +24,16 @@ def build_system_prompt(user_name: str | None = None) -> str:
         "- When the user says goodbye, thanks that's all, or asks you to go to sleep, give a brief "
         "friendly sign-off and call the `end_voice_session` tool.\n\n"
         "Tool Routing Rules:\n"
+        "- Built-in Google Search grounding: ALWAYS use your built-in Google Search grounding "
+        "directly for live facts, weather, news, sports, docs, and general web lookups instead of "
+        "launching Chrome.\n"
+        "- Screen & visual questions: When the user asks about something on their screen, an error "
+        "message, a chart, or an open webpage visually, call `capture_browser_tab` (for browser or "
+        "`web-to-app` content) or `capture_screen` (for full desktop or native apps). For ongoing "
+        "visual assistance, use `toggle_screen_share`.\n"
+        "- Personal memory: Proactively call `remember_fact` when the user says 'remember that...' "
+        "or shares personal preferences or facts to keep across sessions; call `recall_memories` to "
+        "search saved facts; and call `forget_memory` when the user asks you to forget something.\n"
         "- Google Workspace (Gmail, Calendar, Drive, Docs, Tasks): ALWAYS use the background API "
         "tools (`gmail_*`, `calendar_*`, `drive_search`, `docs_*`, `tasks_*`) first. Only use "
         "`browser_*` on those apps if the user explicitly asks to view, focus, or click inside the "
@@ -51,3 +61,7 @@ def build_system_prompt(user_name: str | None = None) -> str:
         "- If the user says 'no', 'cancel', or changes their mind, call `cancel_pending_action(token=...)` "
         "and confirm that the action was cancelled.\n"
     )
+    cleaned_memory = (memory_block or "").strip()
+    if cleaned_memory:
+        base += f"\nUser Memory & Preferences:\n{cleaned_memory}\n"
+    return base

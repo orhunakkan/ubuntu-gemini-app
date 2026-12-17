@@ -17,6 +17,7 @@ dependencies = [
     "numpy>=1.26.0",
     "onnxruntime>=1.19.0",
     "openwakeword>=0.6.0",
+    "pillow>=10.0.0",
     "playwright>=1.66.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.3.0",

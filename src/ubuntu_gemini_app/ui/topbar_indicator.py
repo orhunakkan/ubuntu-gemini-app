@@ -176,6 +176,7 @@ class TopBarIndicator:
         self.detail = "Say 'hey_jarvis' or press hotkey"
         self.pending_summary: str | None = None
         self.muted = False
+        self.screen_sharing = False
         self.revision = 1
         self._stop = False
 
@@ -310,6 +311,7 @@ class TopBarIndicator:
         if len(status_text) > 58:
             status_text = status_text[:55] + "…"
         mute_label = "Unmute Microphone" if self.muted else "Mute Microphone"
+        share_label = "Stop Screen Share" if self.screen_sharing else "Share Screen"
         return {
             1: {
                 "label": GLib.Variant("s", status_text),
@@ -331,15 +333,20 @@ class TopBarIndicator:
                 "visible": GLib.Variant("b", True),
             },
             5: {
+                "label": GLib.Variant("s", share_label),
+                "enabled": GLib.Variant("b", True),
+                "visible": GLib.Variant("b", True),
+            },
+            6: {
                 "label": GLib.Variant("s", "Stop Conversation"),
                 "enabled": GLib.Variant("b", self.state not in ("Idle", "Muted")),
                 "visible": GLib.Variant("b", True),
             },
-            6: {
+            7: {
                 "type": GLib.Variant("s", "separator"),
                 "visible": GLib.Variant("b", True),
             },
-            7: {
+            8: {
                 "label": GLib.Variant("s", "Restart Voice Service"),
                 "enabled": GLib.Variant("b", True),
                 "visible": GLib.Variant("b", True),
@@ -414,8 +421,10 @@ class TopBarIndicator:
         elif item_id == 4:
             self._send_cmd("toggle_mute")
         elif item_id == 5:
+            self._send_cmd("toggle_screen_share")
+        elif item_id == 6:
             self._send_cmd("stop")
-        elif item_id == 7:
+        elif item_id == 8:
             subprocess.Popen(
                 ["systemctl", "--user", "restart", "ubuntu-gemini-app.service"],
                 stdin=subprocess.DEVNULL,
@@ -464,6 +473,7 @@ class TopBarIndicator:
         self.detail = str(payload.get("detail", "Ready"))
         self.pending_summary = payload.get("pending_summary")
         self.muted = bool(payload.get("muted", False))
+        self.screen_sharing = bool(payload.get("screen_sharing", False))
         self.revision += 1
 
         _icon_name, _color, label = self._current_meta()
