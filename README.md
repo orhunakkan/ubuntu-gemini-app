@@ -14,12 +14,12 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 - **GTK4 + Libadwaita Companion Activity Window & Visual SafetyGate:** Open **Open Activity & Captions** from the Ubuntu Top Bar (or automatically when `AUTO_SHOW_CONFIRM_CARD=true` and a confirmation is pending) to view live captions, click one-click **Open** / **Copy** chips for URLs, code snippets, and file paths, browse recent history, and click **Approve** or **Cancel** directly on pending `SafetyGate` actions (synced immediately back to the active Live session).
 - **Voice Dictation ("Polish & Paste"):** Powered by `gemini-transcribe-live-1` in `SMART` mode for crisp, filler-free dictation into any Ubuntu app via `ubuntu-gemini-app dictate` (or `Super+Shift+D`), copying to Wayland clipboard (`wl-copy`) with a desktop notification—or optionally typing via `ydotool`/`wtype` (`DICTATION_DELIVERY=type`) with automatic clipboard fallback.
 - **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Continue Last Chat`, `Dictate Text`, `Open Activity & Captions`, `Mute`, `Share Screen` / `Stop Screen Share`, `Stop`, `Restart`, plus quick **✓ Approve** / **✕ Cancel** items whenever a confirmation is active), and an optional floating GTK4 pill (`UI_MODE=pill`).
-- **66 Built-In Tools Across 6 Layers:**
+- **83 Built-In Tools Across 6 Layers:**
   - **Screen & Tab Vision:** On-demand desktop/tab visual inspection (`capture_screen`, `capture_browser_tab`) and periodic live screen sharing (`toggle_screen_share`).
   - **Personal Memory & Transcript History:** Local SQLite cross-session memory (`remember_fact`, `recall_memories`, `forget_memory`) and recent conversation transcript lookup (`get_recent_transcript`).
-  - **App Launcher & Window Closer:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching (`open_app`, `list_running_apps`, `close_app`, `close_all_apps`).
-  - **Ubuntu System Controls:** Speaker volume/mute (`wpctl`), GNOME dark mode (`gsettings`), display brightness (GNOME D-Bus / `brightnessctl`), Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), MPRIS media playback (Spotify, Chrome/YouTube Music, VLC), and countdown timers (`notify-send`).
-  - **Scoped Local Files & Wayland Clipboard:** Search, read, write, move, and delete files strictly within configured directories (`~/Documents`, `~/Downloads`, `~/Desktop`), plus `wl-paste` / `wl-copy`.
+  - **App Launcher & Window / Workspace Control:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching (`open_app`, `list_running_apps`, `close_app`, `close_all_apps`), plus multi-backend GNOME Wayland (`window-calls` D-Bus) / X11 (`wmctrl`) window & workspace controls (`get_workspace_info`, `list_windows`, `focus_window`, `minimize_window`, `switch_workspace`, `move_window_to_workspace`).
+  - **Ubuntu System, Audio, Focus & Power Controls:** Speaker volume/mute (`wpctl`), PipeWire output/input device switching (`list_audio_devices`, `set_audio_device`), GNOME dark mode & Night Light (`set_dark_mode`, `set_night_light`), Do Not Disturb (`get_do_not_disturb`, `set_do_not_disturb`), power profiles & UPower/sysfs battery status (`get_power_status`, `set_power_profile`), lock screen (`lock_screen`), confirmation-gated suspend/reboot/poweroff (`system_power_action`), display brightness (GNOME D-Bus / `brightnessctl`), Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), MPRIS media playback (Spotify, Chrome/YouTube Music, VLC), and countdown timers (`notify-send`).
+  - **Scoped Local Files, XDG Trash & Wayland Clipboard:** Search, read, write, move, safely trash/restore (`delete_file` via `gio trash` by default, `list_trash`, `restore_trashed_file`) strictly within configured directories (`~/Documents`, `~/Downloads`, `~/Desktop`), plus `wl-paste` / `wl-copy`.
   - **Google Workspace (Optional OAuth2):** Gmail, Google Calendar, Google Drive, Google Docs, and Google Tasks with GNOME Keyring token storage.
   - **Live Chrome Extension Bridge (+ Optional CDP Fallback):** A local Manifest V3 Chrome extension (`chrome-extension/`) connected via Chrome Native Messaging over a `0600` Unix domain socket (zero TCP ports) lets the agent inspect and operate directly inside your existing Google Chrome tabs and `web-to-app` app windows (YouTube Music, Google Keep, Flights, etc.)—including Shadow DOM / Polymer SPAs—without ever launching a separate Chrome browser. Optional Playwright/CDP isolated mode remains available via `BROWSER_BACKEND=cdp`.
   - **Pluggable Native Adapters & Optional MCP Bridge:** Includes a safety-gated shell runner, MPRIS media controls, GNOME utility shortcuts, and support for connecting local stdio MCP servers via `config.toml`.
@@ -50,9 +50,9 @@ Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app
 
 | Tier | Behavior | Examples |
 | :--- | :--- | :--- |
-| `READ` | Runs immediately | Check volume, search files/emails, list calendar events, capture screen/tab (`capture_screen`, `capture_browser_tab`), search memories (`recall_memories`), read-only shell commands (`ls`, `df`, `git status`) |
-| `SAFE_MUTATE` | Runs immediately | Open or close apps/tabs (`open_app`, `close_app`, `close_all_apps`, `browser_close_tab`), adjust volume, toggle dark mode, toggle screen sharing (`toggle_screen_share`), save/forget personal memories (`remember_fact`, `forget_memory`), create a Gmail draft, add a solo calendar event or task |
-| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `gmail_send`, `gmail_send_draft`, `delete_file`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
+| `READ` | Runs immediately | Check volume, list audio devices (`list_audio_devices`), check Do Not Disturb / power & battery (`get_do_not_disturb`, `get_power_status`), inspect windows/workspaces (`list_windows`, `get_workspace_info`), list trash (`list_trash`), search files/emails, list calendar events, capture screen/tab (`capture_screen`, `capture_browser_tab`), search memories (`recall_memories`), read-only shell commands (`ls`, `df`, `git status`) |
+| `SAFE_MUTATE` | Runs immediately | Open or close apps/tabs (`open_app`, `close_app`, `close_all_apps`, `browser_close_tab`), switch audio output/input (`set_audio_device`), toggle Do Not Disturb / Night Light / dark mode / power profile / lock screen, focus/minimize windows or switch workspaces, restore trashed files (`restore_trashed_file`), adjust volume, toggle screen sharing (`toggle_screen_share`), save/forget personal memories (`remember_fact`, `forget_memory`), create a Gmail draft, add a solo calendar event or task |
+| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `system_power_action` (`suspend` / `reboot` / `poweroff`), `delete_file` (moves to XDG Trash by default, or permanently unlinks when `permanent=true`), `gmail_send`, `gmail_send_draft`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
 
 ## Requirements
 
@@ -110,6 +110,12 @@ Operate directly inside your signed-in Google Chrome tabs and shared-profile `we
    ```
    *(Note: `chrome-extension/manifest.json` includes a public-only RSA key so Chrome assigns a deterministic unpacked extension ID `kdafaigknfjaflocfmlmebifjgggmmbk` with no private key stored anywhere. You can also pass `--extension-id <id>` to `./scripts/install.sh` or `install-chrome-bridge` if you use a custom ID.)*
 
+### GNOME Wayland Window & Workspace Control (`window-calls`)
+Full window listing, focusing, minimizing, and moving across workspaces on GNOME Wayland uses the lightweight [Window Calls](https://extensions.gnome.org/extension/4724/window-calls/) GNOME Shell extension (`window-calls@domandoman.xyz`), with automatic fallback to `wmctrl` on X11 sessions and graceful degradation if unavailable. Check status and print setup steps anytime with:
+```bash
+uv run ubuntu-gemini-app setup-window-control
+```
+
 ### GNOME Global Keyboard Shortcuts
 Run:
 ```bash
@@ -159,6 +165,7 @@ risk_tier = "CONFIRM_REQUIRED"
 | `uv run ubuntu-gemini-app check` | Verify API key, PipeWire AEC, tools, and Workspace auth |
 | `uv run ubuntu-gemini-app setup-aec` | Write PipeWire WebRTC echo-cancellation config |
 | `uv run ubuntu-gemini-app setup-hotkey` | Print GNOME shortcut setup instructions |
+| `uv run ubuntu-gemini-app setup-window-control` | Probe GNOME Wayland `window-calls` D-Bus status and print setup steps |
 | `uv run ubuntu-gemini-app auth-google` | Run interactive Google Workspace OAuth2 sign-in |
 | `uv run ubuntu-gemini-app install-chrome-bridge` | Install Chrome Native Messaging host manifest for `chrome-extension/` |
 | `uv run ubuntu-gemini-app browser-status` | Check Chrome Extension Bridge connection (`--tabs` lists open Chrome/WebToApp tabs) |

@@ -132,6 +132,13 @@ def build_default_registry(
         pass
 
     try:
+        from ubuntu_gemini_app.tools.windows import WindowControlPlugin
+
+        registry.register_plugin(WindowControlPlugin())
+    except ImportError:
+        pass
+
+    try:
         from ubuntu_gemini_app.tools.files import LocalFilesPlugin
 
         registry.register_plugin(LocalFilesPlugin(allowed_dirs=settings.allowed_dir_paths))
@@ -773,6 +780,19 @@ def _cmd_check(settings: Settings) -> int:
     )
 
     print(f"[INFO] Allowed file dirs: {[str(p) for p in settings.allowed_dir_paths]}")
+    try:
+        from ubuntu_gemini_app.tools.windows import WindowManagerController
+
+        win_info = WindowManagerController().get_workspace_info()
+        win_backend = win_info.get("backend", "none")
+        print(
+            f"[{'OK' if win_backend != 'none' else 'INFO'}] Window control: "
+            f"backend={win_backend}, session={win_info.get('session_type')}, "
+            f"workspaces={win_info.get('num_workspaces')} "
+            f"(run 'ubuntu-gemini-app setup-window-control' if backend=none)"
+        )
+    except ImportError:
+        pass
     reg = build_default_registry(
         settings,
         memory_store=mem_store,
@@ -884,6 +904,46 @@ def _cmd_setup_hotkey() -> int:
     return 0
 
 
+def _cmd_setup_window_control() -> int:
+    from ubuntu_gemini_app.tools.windows import WindowManagerController
+
+    ctrl = WindowManagerController()
+    info = ctrl.get_workspace_info()
+    backend = info.get("backend", "none")
+    session_type = info.get("session_type", "unknown")
+
+    print("=== Ubuntu GNOME Window & Workspace Control Setup ===")
+    print(f"Session type:       {session_type}")
+    print(f"Active backend:     {backend}")
+    print(f"Num workspaces:     {info.get('num_workspaces')}")
+    print(f"Dynamic workspaces: {info.get('dynamic_workspaces')}")
+    print("")
+    if backend == "gnome_window_calls":
+        print("[OK] 'Window Calls' D-Bus interface (org.gnome.Shell.Extensions.Windows) is active!")
+        print("     Full Wayland window listing, focusing, minimizing, and workspace controls are ready.")
+        return 0
+    if backend == "wmctrl":
+        print("[OK] X11 wmctrl backend is active and ready.")
+        return 0
+
+    print("[INFO] 'org.gnome.Shell.Extensions.Windows' is not currently active.")
+    print("On Ubuntu GNOME Wayland, native window enumeration/focusing requires the lightweight")
+    print("'Window Calls' GNOME Shell extension (window-calls@domandoman.xyz):")
+    print("")
+    print("  1. Install 'Extension Manager' (or visit extensions.gnome.org):")
+    print("       sudo apt install gnome-shell-extension-manager")
+    print("     Or open: https://extensions.gnome.org/extension/4724/window-calls/")
+    print("  2. Search for 'Window Calls' by domandoman and click Install.")
+    print("  3. Enable the extension:")
+    print("       gnome-extensions enable window-calls@domandoman.xyz")
+    print("  4. Verify D-Bus activation:")
+    print("       ubuntu-gemini-app setup-window-control")
+    print("")
+    print("Note: If you are on an X11 session instead of Wayland, you can alternatively install wmctrl:")
+    print("       sudo apt install wmctrl")
+    return 0
+
+
 def _cmd_history(settings: Settings, args: argparse.Namespace) -> int:
     store = TranscriptStore(
         settings.history_db_path,
@@ -992,6 +1052,10 @@ def cli(argv: list[str] | None = None) -> int:
     sub.add_parser("check", help="Check environment, PipeWire AEC, API key, and tools")
     sub.add_parser("setup-aec", help="Write PipeWire user echo-cancellation config")
     sub.add_parser("setup-hotkey", help="Print GNOME custom keyboard shortcut instructions")
+    sub.add_parser(
+        "setup-window-control",
+        help="Check GNOME Wayland Window Calls D-Bus status and print setup instructions",
+    )
     sub.add_parser("auth-google", help="Sign in to Google Workspace via OAuth2 browser flow")
 
     install_bridge_p = sub.add_parser(
@@ -1040,6 +1104,8 @@ def cli(argv: list[str] | None = None) -> int:
         return _cmd_setup_aec()
     if command == "setup-hotkey":
         return _cmd_setup_hotkey()
+    if command == "setup-window-control":
+        return _cmd_setup_window_control()
     if command == "auth-google":
         return _cmd_auth_google(settings)
     if command == "install-chrome-bridge":
