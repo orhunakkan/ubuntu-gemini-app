@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from datetime import datetime
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 import shutil
 import signal
 import sys
+import time
 from typing import Any, Awaitable, Callable
 
 from ubuntu_gemini_app.audio.io_stream import (
@@ -22,6 +24,8 @@ from ubuntu_gemini_app.audio.io_stream import (
 from ubuntu_gemini_app.audio.routing import AudioEnvironmentController
 from ubuntu_gemini_app.audio.wake_word import WakeWordDetector
 from ubuntu_gemini_app.config import Settings, load_settings
+from ubuntu_gemini_app.history import HistoryPlugin, TranscriptStore
+from ubuntu_gemini_app.live.dictation import DictationSession
 from ubuntu_gemini_app.live.session import GeminiLiveSession
 from ubuntu_gemini_app.memory import MemoryPlugin, MemoryStore
 from ubuntu_gemini_app.safety.gate import SafetyGate
@@ -75,6 +79,7 @@ def build_default_registry(
     on_pending_changed=None,
     chrome_bridge: Any | None = None,
     memory_store: MemoryStore | None = None,
+    transcript_store: TranscriptStore | None = None,
     vision_backend: ScreenCaptureBackend | None = None,
     frame_sender: Callable[[bytes], Awaitable[bool]] | None = None,
     screen_share_controller: Any | None = None,
@@ -89,6 +94,13 @@ def build_default_registry(
     # Persistent personal memory plugin
     store = memory_store or MemoryStore(settings.memory_db_path)
     registry.register_plugin(MemoryPlugin(store))
+
+    # Persistent transcript & activity history plugin
+    h_store = transcript_store or TranscriptStore(
+        settings.history_db_path,
+        max_sessions=settings.history_max_sessions,
+    )
+    registry.register_plugin(HistoryPlugin(h_store))
 
     # Screen & browser-tab vision plugin
     if settings.enable_vision:
@@ -160,6 +172,7 @@ class VoiceAgentDaemon:
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
         self._active_session: GeminiLiveSession | None = None
+        self._active_dictation: DictationSession | None = None
         self._audio: AudioIOStream | None = None
         self._ipc = IPCServer(settings.ipc_socket_path, self._handle_ipc_command)
         self._indicator = StatusIndicator(
@@ -169,6 +182,10 @@ class VoiceAgentDaemon:
         )
         self._chrome_bridge = ChromeExtensionBridgeServer(settings.chrome_bridge_socket_path)
         self._memory_store = MemoryStore(settings.memory_db_path)
+        self._transcript_store = TranscriptStore(
+            settings.history_db_path,
+            max_sessions=settings.history_max_sessions,
+        )
         self._audio_env = AudioEnvironmentController()
         self._vision_backend = ScreenCaptureBackend(
             chrome_bridge=self._chrome_bridge,
@@ -176,10 +193,16 @@ class VoiceAgentDaemon:
         )
         self._pending_initial_capture = False
         self._pending_screen_share: tuple[str, float] | None = None
+        self._pending_continue_mode = False
+        self._pending_continue_session_id: str | None = None
+        self._pending_dictation = False
+        self._companion_proc: asyncio.subprocess.Process | None = None
+        self._last_companion_launch_at: float = 0.0
         self._registry = build_default_registry(
             settings,
             chrome_bridge=self._chrome_bridge,
             memory_store=self._memory_store,
+            transcript_store=self._transcript_store,
             vision_backend=self._vision_backend,
             frame_sender=self._send_live_frame,
             screen_share_controller=_SessionScreenShareProxy(lambda: self._active_session),
@@ -205,23 +228,174 @@ class VoiceAgentDaemon:
 
         return _capture
 
+    async def _launch_companion_window(self) -> dict[str, Any]:
+        """Launch or focus the standalone GTK4 + Libadwaita Companion Window subprocess."""
+        if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+            return {"ok": False, "error": "No Wayland/X11 display available."}
+        system_python = shutil.which("python3", path="/usr/bin")
+        if not system_python:
+            return {"ok": False, "error": "System /usr/bin/python3 not found."}
+        script = Path(__file__).resolve().parent / "ui" / "companion_window.py"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                system_python,
+                str(script),
+                str(self.settings.ipc_socket_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            self._last_companion_launch_at = time.monotonic()
+            if self._companion_proc is None or self._companion_proc.returncode is not None:
+                self._companion_proc = proc
+            return {"ok": True, "action": "opened_companion", "pid": proc.pid}
+        except Exception as exc:
+            logger.warning("Failed launching companion window: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
     def _on_status(self, event: StatusEvent) -> None:
         logger.info("[%s] %s", event.state.value, event.detail)
         self._ipc.publish_status(event)
+        if (
+            event.state == AgentState.CONFIRMING
+            and self.settings.auto_show_confirm_card
+            and self.settings.enable_ui
+        ):
+            now = time.monotonic()
+            if now - self._last_companion_launch_at >= 2.0:
+                self._last_companion_launch_at = now
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(self._launch_companion_window())
 
     async def _handle_ipc_command(self, cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
         if cmd == "trigger":
+            if self._active_dictation is not None:
+                self._active_dictation.stop()
             if self._active_session is not None:
                 await self._active_session.interrupt_speaking()
                 return {"ok": True, "action": "interrupted"}
             self._wake_event.set()
             return {"ok": True, "action": "triggered"}
+        if cmd == "trigger_continue":
+            raw_sid = payload.get("session_id")
+            sid = str(raw_sid).strip() if raw_sid else None
+            if self._active_dictation is not None:
+                self._active_dictation.stop()
+            if self._active_session is not None:
+                return {"ok": True, "action": "already_active"}
+            self._pending_continue_mode = True
+            self._pending_continue_session_id = sid
+            self._wake_event.set()
+            return {"ok": True, "action": "continuing", "session_id": sid}
+        if cmd == "confirm_pending":
+            token = payload.get("token")
+            if not token:
+                pending = self._registry.safety_gate.list_pending()
+                token = pending[-1].token if pending else None
+            if not token:
+                return {"ok": False, "error": "No pending action to confirm."}
+            result = await self._registry.safety_gate.confirm(str(token))
+            remaining = self._registry.safety_gate.list_pending()
+            is_muted = bool(self._audio.muted if self._audio else False)
+            if remaining:
+                self._on_status(
+                    StatusEvent(
+                        state=AgentState.CONFIRMING,
+                        detail=remaining[-1].summary,
+                        pending_token=remaining[-1].token,
+                        pending_summary=remaining[-1].summary,
+                        muted=is_muted,
+                    )
+                )
+            else:
+                next_state = (
+                    AgentState.LISTENING if self._active_session is not None else AgentState.IDLE
+                )
+                detail = (
+                    f"Approved: {result.get('summary', '')}"
+                    if result.get("status") == "executed"
+                    else str(result.get("error", "Standing by"))
+                )
+                self._on_status(StatusEvent(state=next_state, detail=detail, muted=is_muted))
+            if self._active_session is not None and result.get("status") == "executed":
+                res_detail = json.dumps(result.get("result", ""), default=str)[:300]
+                await self._active_session.notify_external_confirmation(
+                    "approved",
+                    str(result.get("summary", "")),
+                    detail=res_detail,
+                )
+            return {"ok": result.get("status") == "executed", **result}
+        if cmd == "cancel_pending":
+            raw_token = payload.get("token")
+            result = self._registry.safety_gate.cancel(str(raw_token) if raw_token else None)
+            remaining = self._registry.safety_gate.list_pending()
+            is_muted = bool(self._audio.muted if self._audio else False)
+            if remaining:
+                self._on_status(
+                    StatusEvent(
+                        state=AgentState.CONFIRMING,
+                        detail=remaining[-1].summary,
+                        pending_token=remaining[-1].token,
+                        pending_summary=remaining[-1].summary,
+                        muted=is_muted,
+                    )
+                )
+            else:
+                next_state = (
+                    AgentState.LISTENING if self._active_session is not None else AgentState.IDLE
+                )
+                detail = (
+                    f"Cancelled: {result.get('summary', '')}"
+                    if result.get("status") == "cancelled"
+                    else "Standing by"
+                )
+                self._on_status(StatusEvent(state=next_state, detail=detail, muted=is_muted))
+            if self._active_session is not None and result.get("status") == "cancelled":
+                await self._active_session.notify_external_confirmation(
+                    "cancelled",
+                    str(result.get("summary", "")),
+                )
+            return {"ok": result.get("status") in ("cancelled", "noop"), **result}
+        if cmd == "get_history":
+            limit = max(1, min(100, int(payload.get("limit") or 15)))
+            session_id = payload.get("session_id")
+            if session_id:
+                turns = self._transcript_store.get_session_turns(str(session_id), limit=limit)
+                return {"ok": True, "session_id": str(session_id), "turns": turns}
+            sessions = self._transcript_store.list_sessions(limit=limit)
+            return {"ok": True, "sessions": sessions}
+        if cmd == "open_companion":
+            return await self._launch_companion_window()
+        if cmd == "start_dictation":
+            if self._active_dictation is not None:
+                return {"ok": True, "action": "already_dictating", "dictating": True}
+            if self._active_session is not None:
+                self._active_session.request_stop()
+            self._pending_dictation = True
+            self._wake_event.set()
+            return {"ok": True, "action": "starting_dictation", "dictating": True}
+        if cmd == "stop_dictation":
+            if self._active_dictation is not None:
+                self._active_dictation.stop()
+                return {"ok": True, "action": "stopping_dictation", "dictating": False}
+            self._pending_dictation = False
+            return {"ok": True, "action": "idle", "dictating": False}
+        if cmd == "toggle_dictation":
+            if self._active_dictation is not None:
+                self._active_dictation.stop()
+                return {"ok": True, "action": "stopping_dictation", "dictating": False}
+            if self._active_session is not None:
+                self._active_session.request_stop()
+            self._pending_dictation = True
+            self._wake_event.set()
+            return {"ok": True, "action": "starting_dictation", "dictating": True}
         if cmd == "interrupt":
             if self._active_session is not None:
                 await self._active_session.interrupt_speaking()
                 return {"ok": True, "action": "interrupted"}
             return {"ok": True, "action": "idle"}
         if cmd == "stop":
+            if self._active_dictation is not None:
+                self._active_dictation.stop()
             if self._active_session is not None:
                 self._active_session.request_stop()
             return {"ok": True, "action": "stopped_session"}
@@ -327,6 +501,8 @@ class VoiceAgentDaemon:
     def request_shutdown(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        if self._active_dictation is not None:
+            self._active_dictation.stop()
         if self._active_session is not None:
             self._active_session.request_stop()
 
@@ -381,6 +557,30 @@ class VoiceAgentDaemon:
                     break
                 self._wake_event.clear()
 
+                if self._pending_dictation:
+                    self._pending_dictation = False
+                    dictation = DictationSession(
+                        self.settings,
+                        self._audio,
+                        on_status=self._on_status,
+                    )
+                    self._active_dictation = dictation
+                    try:
+                        self._audio_env.duck_other_streams(
+                            self.settings.auto_duck_media,
+                            self.settings.duck_volume_percent,
+                        )
+                        await dictation.run()
+                    except Exception as exc:
+                        logger.error("Dictation session ended with error: %s", exc)
+                        await asyncio.sleep(0.5)
+                    finally:
+                        self._audio_env.restore_other_streams()
+                        self._active_dictation = None
+                        if detector is not None:
+                            detector.reset()
+                    continue
+
                 effective_echo, echo_reason = self._audio_env.resolve_echo_protection(
                     self.settings.echo_protection,
                     self.settings.auto_detect_headphones,
@@ -393,6 +593,25 @@ class VoiceAgentDaemon:
                 self._pending_initial_capture = False
                 pending_share = self._pending_screen_share
                 self._pending_screen_share = None
+                continue_mode = self._pending_continue_mode
+                continue_sid = self._pending_continue_session_id
+                self._pending_continue_mode = False
+                self._pending_continue_session_id = None
+
+                prior_turns: list[dict[str, Any]] | None = None
+                if continue_mode:
+                    loaded_sid, loaded_turns = self._transcript_store.get_latest_session_turns(
+                        max_turns=12,
+                        max_chars=4000,
+                        session_id=continue_sid,
+                    )
+                    if loaded_turns:
+                        prior_turns = loaded_turns
+                        logger.info(
+                            "Continuing session %s with %d prior turn(s).",
+                            loaded_sid,
+                            len(loaded_turns),
+                        )
 
                 async def _on_connected(active_sess: GeminiLiveSession) -> None:
                     if pending_capture:
@@ -416,6 +635,8 @@ class VoiceAgentDaemon:
                     self._audio,
                     on_status=self._on_status,
                     memory_store=self._memory_store,
+                    transcript_store=self._transcript_store,
+                    prior_turns=prior_turns,
                     echo_protection_override=effective_echo,
                 )
                 self._active_session = session
@@ -538,8 +759,26 @@ def _cmd_check(settings: Settings) -> int:
     mem_store = MemoryStore(settings.memory_db_path)
     print(f"[OK] Personal memory: {mem_store.count()} saved item(s) at {settings.memory_db_path}")
 
+    hist_store = TranscriptStore(
+        settings.history_db_path, max_sessions=settings.history_max_sessions
+    )
+    print(
+        f"[OK] Transcript history: {hist_store.count_sessions()} session(s) "
+        f"(max={settings.history_max_sessions}) at {settings.history_db_path}"
+    )
+    print(
+        f"[INFO] Voice dictation: model={settings.dictation_model}, mode={settings.dictation_mode}, "
+        f"delivery={settings.dictation_delivery}, wl-copy={bool(shutil.which('wl-copy'))}, "
+        f"ydotool={bool(shutil.which('ydotool'))}, wtype={bool(shutil.which('wtype'))}"
+    )
+
     print(f"[INFO] Allowed file dirs: {[str(p) for p in settings.allowed_dir_paths]}")
-    reg = build_default_registry(settings, memory_store=mem_store, vision_backend=vision_backend)
+    reg = build_default_registry(
+        settings,
+        memory_store=mem_store,
+        transcript_store=hist_store,
+        vision_backend=vision_backend,
+    )
     print(f"[OK] Registered tools ({len(reg.list_names())}): {', '.join(reg.list_names())}")
     try:
         from ubuntu_gemini_app.tools.workspace import WorkspaceAuthManager
@@ -634,11 +873,52 @@ def _cmd_browser_status(settings: Settings, list_tabs: bool = False) -> int:
 
 def _cmd_setup_hotkey() -> int:
     project_dir = Path(__file__).resolve().parents[2]
-    print("To bind a GNOME global keyboard shortcut:")
+    print("To bind GNOME global keyboard shortcuts:")
     print("  1. Open Settings -> Keyboard -> View and Customize Shortcuts -> Custom Shortcuts")
-    print("  2. Add a shortcut with command:")
+    print("  2. Voice Assistant (e.g. Super+G or Super+Space):")
     print(f"     uv run --project {project_dir} ubuntu-gemini-app trigger")
-    print("  3. Assign a convenient hotkey such as Super+G or Super+Space.")
+    print("  3. Voice Dictation / Polish & Paste (e.g. Super+Shift+D):")
+    print(f"     uv run --project {project_dir} ubuntu-gemini-app dictate")
+    print("  4. Continue Last Chat (optional):")
+    print(f"     uv run --project {project_dir} ubuntu-gemini-app continue")
+    return 0
+
+
+def _cmd_history(settings: Settings, args: argparse.Namespace) -> int:
+    store = TranscriptStore(
+        settings.history_db_path,
+        max_sessions=settings.history_max_sessions,
+    )
+    if getattr(args, "clear", False):
+        removed = store.clear()
+        print(f"Cleared {removed} transcript session(s).")
+        return 0
+
+    session_id = getattr(args, "session", None)
+    limit = max(1, int(getattr(args, "limit", 10) or 10))
+    if session_id:
+        turns = store.get_session_turns(str(session_id), limit=max(50, limit))
+        if not turns:
+            print(f"No turns found for session '{session_id}'.")
+            return 1
+        print(f"=== Transcript Session {session_id} ===")
+        for turn in turns:
+            ts = datetime.fromtimestamp(turn["created_at"]).strftime("%H:%M:%S")
+            role = turn["role"].upper()
+            if turn["role"] == "tool" and turn.get("tool_name"):
+                print(f"[{ts}] TOOL({turn['tool_name']}): {turn['text']}")
+            else:
+                print(f"[{ts}] {role}: {turn['text']}")
+        return 0
+
+    sessions = store.list_sessions(limit=limit)
+    if not sessions:
+        print("No transcript sessions saved.")
+        return 0
+    for sess in sessions:
+        ts = datetime.fromtimestamp(sess["started_at"]).strftime("%Y-%m-%d %H:%M")
+        summary = sess["summary"] or "Voice session"
+        print(f"{sess['id']}  [{ts}]  ({sess['turn_count']} turns)  {summary}")
     return 0
 
 
@@ -693,6 +973,16 @@ def cli(argv: list[str] | None = None) -> int:
     run_p.add_argument("--no-ui", action="store_true", help="Disable GTK4 floating pill")
 
     sub.add_parser("trigger", help="Wake the daemon (or interrupt Gemini if currently speaking)")
+    cont_p = sub.add_parser("continue", help="Wake the daemon and continue the last conversation")
+    cont_p.add_argument("--session", default=None, help="Optional specific session ID to continue")
+    sub.add_parser(
+        "dictate",
+        help="Toggle Voice Dictation ('Polish & Paste') on the daemon, or run one-shot dictation",
+    )
+    hist_p = sub.add_parser("history", help="Inspect or clear saved conversation transcripts")
+    hist_p.add_argument("--limit", type=int, default=10, help="Number of sessions to display")
+    hist_p.add_argument("--session", default=None, help="Show turns for a specific session ID")
+    hist_p.add_argument("--clear", action="store_true", help="Delete all saved transcript history")
     sub.add_parser("interrupt", help="Immediately interrupt Gemini mid-sentence and listen")
     sub.add_parser("launch", help="Wake the daemon if running, or start its systemd user service")
     sub.add_parser("stop", help="Stop the currently active voice conversation")
@@ -762,6 +1052,49 @@ def cli(argv: list[str] | None = None) -> int:
         return _cmd_browser_status(settings, list_tabs=bool(getattr(args, "tabs", False)))
     if command == "memory":
         return _cmd_memory(settings, args)
+    if command == "history":
+        return _cmd_history(settings, args)
+    if command == "continue":
+        extra = {"session_id": args.session} if getattr(args, "session", None) else None
+        try:
+            resp = send_ipc_command(settings.ipc_socket_path, "trigger_continue", extra=extra)
+            print(json.dumps(resp, indent=2))
+            return 0 if resp.get("ok") else 1
+        except OSError as exc:
+            print(f"Daemon is not running at {settings.ipc_socket_path}: {exc}", file=sys.stderr)
+            return 1
+    if command == "dictate":
+        try:
+            resp = send_ipc_command(settings.ipc_socket_path, "toggle_dictation")
+            print(json.dumps(resp, indent=2))
+            return 0 if resp.get("ok") else 1
+        except OSError:
+            # Daemon isn't running — run standalone one-shot dictation
+            async def _run_one_shot_dictation() -> dict[str, Any]:
+                audio = AudioIOStream(
+                    backend=settings.audio_backend,
+                    input_sample_rate=settings.input_sample_rate,
+                    output_sample_rate=settings.output_sample_rate,
+                    frame_ms=settings.frame_ms,
+                )
+                await audio.start()
+                dictation = DictationSession(
+                    settings,
+                    audio,
+                    on_status=lambda ev: print(f"[{ev.state.value}] {ev.detail}"),
+                )
+                loop = asyncio.get_running_loop()
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    with contextlib.suppress(NotImplementedError):
+                        loop.add_signal_handler(sig, dictation.stop)
+                try:
+                    return await dictation.run()
+                finally:
+                    await audio.stop()
+
+            result = asyncio.run(_run_one_shot_dictation())
+            print(json.dumps(result, indent=2))
+            return 0 if result.get("status") in ("ok", "empty") else 1
     if command == "launch":
         try:
             resp = send_ipc_command(settings.ipc_socket_path, "trigger")
@@ -801,6 +1134,9 @@ def cli(argv: list[str] | None = None) -> int:
             await audio.start()
             bridge_proxy = IPCChromeBridgeProxy(settings.ipc_socket_path)
             mem_store = MemoryStore(settings.memory_db_path)
+            hist_store = TranscriptStore(
+                settings.history_db_path, max_sessions=settings.history_max_sessions
+            )
             audio_env = AudioEnvironmentController()
             effective_echo, _echo_reason = audio_env.resolve_echo_protection(
                 settings.echo_protection,
@@ -816,6 +1152,7 @@ def cli(argv: list[str] | None = None) -> int:
                 settings,
                 chrome_bridge=bridge_proxy,
                 memory_store=mem_store,
+                transcript_store=hist_store,
                 frame_sender=_send_chat_frame,
                 screen_share_controller=_SessionScreenShareProxy(lambda: session_ref[0]),
             )
@@ -825,6 +1162,7 @@ def cli(argv: list[str] | None = None) -> int:
                 audio,
                 on_status=lambda ev: print(f"[{ev.state.value}] {ev.detail}"),
                 memory_store=mem_store,
+                transcript_store=hist_store,
                 echo_protection_override=effective_echo,
             )
             session_ref[0] = session

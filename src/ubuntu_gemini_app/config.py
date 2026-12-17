@@ -58,6 +58,32 @@ class Settings(BaseSettings):
         alias="MEMORY_DB_PATH",
     )
 
+    # Persistent transcript & activity history
+    history_db_path: Path = Field(
+        default=Path("~/.local/share/ubuntu-gemini-app/history.db"),
+        alias="HISTORY_DB_PATH",
+    )
+    history_max_sessions: int = Field(
+        default=100, alias="HISTORY_MAX_SESSIONS", ge=1, le=5000
+    )
+
+    # Voice dictation ("Polish & Paste" via gemini-transcribe-live-1)
+    dictation_model: str = Field(
+        default="gemini-transcribe-live-1", alias="DICTATION_MODEL"
+    )
+    dictation_mode: Literal["SMART", "VERBATIM"] = Field(
+        default="SMART", alias="DICTATION_MODE"
+    )
+    dictation_delivery: Literal["clipboard", "type"] = Field(
+        default="clipboard", alias="DICTATION_DELIVERY"
+    )
+    dictation_custom_vocabulary: str = Field(
+        default="", alias="DICTATION_CUSTOM_VOCABULARY"
+    )
+    dictation_silence_timeout_seconds: float = Field(
+        default=6.0, alias="DICTATION_SILENCE_TIMEOUT_SECONDS", ge=1.5, le=60.0
+    )
+
     # Wake word
     wake_word_model: str = Field(default="hey_jarvis", alias="WAKE_WORD_MODEL")
     wake_word_threshold: float = Field(default=0.5, alias="WAKE_WORD_THRESHOLD", ge=0.05, le=0.99)
@@ -101,6 +127,7 @@ class Settings(BaseSettings):
     ipc_socket_path: Path = Field(default_factory=_default_ipc_socket, alias="IPC_SOCKET_PATH")
     enable_ui: bool = Field(default=True, alias="ENABLE_UI")
     ui_mode: Literal["topbar", "pill"] = Field(default="topbar", alias="UI_MODE")
+    auto_show_confirm_card: bool = Field(default=True, alias="AUTO_SHOW_CONFIRM_CARD")
 
     # Google Workspace OAuth2 (Slice 3)
     google_oauth_client_path: Path = Field(
@@ -142,6 +169,7 @@ class Settings(BaseSettings):
         "chrome_profile_dir",
         "mcp_config_path",
         "memory_db_path",
+        "history_db_path",
         mode="before",
     )
     @classmethod

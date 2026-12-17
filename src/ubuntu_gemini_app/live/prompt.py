@@ -34,6 +34,8 @@ def build_system_prompt(user_name: str | None = None, memory_block: str = "") ->
         "- Personal memory: Proactively call `remember_fact` when the user says 'remember that...' "
         "or shares personal preferences or facts to keep across sessions; call `recall_memories` to "
         "search saved facts; and call `forget_memory` when the user asks you to forget something.\n"
+        "- Conversation history: Call `get_recent_transcript` when the user asks what you just "
+        "talked about or asks to repeat a link, command, or answer from an earlier conversation.\n"
         "- Google Workspace (Gmail, Calendar, Drive, Docs, Tasks): ALWAYS use the background API "
         "tools (`gmail_*`, `calendar_*`, `drive_search`, `docs_*`, `tasks_*`) first. Only use "
         "`browser_*` on those apps if the user explicitly asks to view, focus, or click inside the "

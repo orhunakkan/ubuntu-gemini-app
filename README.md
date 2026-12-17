@@ -10,10 +10,13 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 - **Screen & Browser-Tab Vision:** Captures full Ubuntu Wayland desktop screenshots (via XDG Desktop Portal with `gnome-screenshot`/`grim` fallbacks) or the active Chrome / `web-to-app` tab via the Chrome Extension Bridge (`capture_screen`, `capture_browser_tab`), plus optional 1 FPS live screen sharing (`toggle_screen_share` or the Top Bar **Share Screen** menu item).
 - **Built-In Google Search Grounding:** Answers live weather, news, sports, docs, and web queries natively inside `gemini-4-live` (`ENABLE_GOOGLE_SEARCH=true`) without opening Chrome.
 - **Persistent Personal Memory:** Stores durable facts and preferences locally in a `0600`-permission SQLite database (`~/.local/share/ubuntu-gemini-app/memory.db`), injects recent memories into every session prompt, and exposes voice tools (`remember_fact`, `recall_memories`, `forget_memory`) plus `ubuntu-gemini-app memory` CLI commands.
-- **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Mute`, `Share Screen` / `Stop Screen Share`, `Stop`, `Restart`), and an optional floating GTK4 pill (`UI_MODE=pill`).
-- **65 Built-In Tools Across 6 Layers:**
+- **Persistent Transcript History & "Continue Last Chat":** Records conversation turns and tool activity locally in a `0600`-permission SQLite database (`~/.local/share/ubuntu-gemini-app/history.db`, retaining up to `HISTORY_MAX_SESSIONS=100` sessions). Resume your previous conversation seamlessly via `ubuntu-gemini-app continue`, the Top Bar menu, or the Companion Window—or ask Gemini *"What did we just talk about?"* (`get_recent_transcript`).
+- **GTK4 + Libadwaita Companion Activity Window & Visual SafetyGate:** Open **Open Activity & Captions** from the Ubuntu Top Bar (or automatically when `AUTO_SHOW_CONFIRM_CARD=true` and a confirmation is pending) to view live captions, click one-click **Open** / **Copy** chips for URLs, code snippets, and file paths, browse recent history, and click **Approve** or **Cancel** directly on pending `SafetyGate` actions (synced immediately back to the active Live session).
+- **Voice Dictation ("Polish & Paste"):** Powered by `gemini-transcribe-live-1` in `SMART` mode for crisp, filler-free dictation into any Ubuntu app via `ubuntu-gemini-app dictate` (or `Super+Shift+D`), copying to Wayland clipboard (`wl-copy`) with a desktop notification—or optionally typing via `ydotool`/`wtype` (`DICTATION_DELIVERY=type`) with automatic clipboard fallback.
+- **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Continue Last Chat`, `Dictate Text`, `Open Activity & Captions`, `Mute`, `Share Screen` / `Stop Screen Share`, `Stop`, `Restart`, plus quick **✓ Approve** / **✕ Cancel** items whenever a confirmation is active), and an optional floating GTK4 pill (`UI_MODE=pill`).
+- **66 Built-In Tools Across 6 Layers:**
   - **Screen & Tab Vision:** On-demand desktop/tab visual inspection (`capture_screen`, `capture_browser_tab`) and periodic live screen sharing (`toggle_screen_share`).
-  - **Personal Memory:** Local SQLite cross-session memory (`remember_fact`, `recall_memories`, `forget_memory`).
+  - **Personal Memory & Transcript History:** Local SQLite cross-session memory (`remember_fact`, `recall_memories`, `forget_memory`) and recent conversation transcript lookup (`get_recent_transcript`).
   - **App Launcher & Window Closer:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching (`open_app`, `list_running_apps`, `close_app`, `close_all_apps`).
   - **Ubuntu System Controls:** Speaker volume/mute (`wpctl`), GNOME dark mode (`gsettings`), display brightness (GNOME D-Bus / `brightnessctl`), Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), MPRIS media playback (Spotify, Chrome/YouTube Music, VLC), and countdown timers (`notify-send`).
   - **Scoped Local Files & Wayland Clipboard:** Search, read, write, move, and delete files strictly within configured directories (`~/Documents`, `~/Downloads`, `~/Desktop`), plus `wl-paste` / `wl-copy`.
@@ -107,12 +110,15 @@ Operate directly inside your signed-in Google Chrome tabs and shared-profile `we
    ```
    *(Note: `chrome-extension/manifest.json` includes a public-only RSA key so Chrome assigns a deterministic unpacked extension ID `kdafaigknfjaflocfmlmebifjgggmmbk` with no private key stored anywhere. You can also pass `--extension-id <id>` to `./scripts/install.sh` or `install-chrome-bridge` if you use a custom ID.)*
 
-### GNOME Global Keyboard Shortcut
+### GNOME Global Keyboard Shortcuts
 Run:
 ```bash
 uv run ubuntu-gemini-app setup-hotkey
 ```
-Bind the printed `ubuntu-gemini-app trigger` command to any shortcut (such as `Super+G`) in *Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts*.
+In *Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts*, add:
+- **Talk / Interrupt (`Super+G` or `Super+Space`):** `uv run --project <repo> ubuntu-gemini-app trigger`
+- **Voice Dictation — Polish & Paste (`Super+Shift+D`):** `uv run --project <repo> ubuntu-gemini-app dictate`
+- **Continue Last Chat (optional):** `uv run --project <repo> ubuntu-gemini-app continue`
 
 ### Google Workspace (Gmail, Calendar, Drive, Docs, Tasks)
 1. In [Google Cloud Console](https://console.cloud.google.com/), enable the **Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, and **Google Tasks** APIs.
@@ -143,7 +149,10 @@ risk_tier = "CONFIRM_REQUIRED"
 | :--- | :--- |
 | `uv run ubuntu-gemini-app run` | Start daemon (wake word + IPC + GTK4 floating pill). Flags: `--no-wake-word`, `--no-ui` |
 | `uv run ubuntu-gemini-app trigger` | Wake the running daemon immediately (for GNOME hotkeys) |
-| `uv run ubuntu-gemini-app stop` | End the active conversation and return to standby |
+| `uv run ubuntu-gemini-app continue [--session <id>]` | Wake the daemon and inject recent turns from the last (or chosen) conversation |
+| `uv run ubuntu-gemini-app dictate` | Toggle Voice Dictation ("Polish & Paste") on the daemon, or run standalone one-shot dictation |
+| `uv run ubuntu-gemini-app history [--limit 10] [--session <id>] [--clear]` | List recent transcripts, inspect a session's turns, or clear saved history |
+| `uv run ubuntu-gemini-app stop` | End the active conversation or dictation and return to standby |
 | `uv run ubuntu-gemini-app mute` / `unmute` | Mute or unmute microphone capture |
 | `uv run ubuntu-gemini-app status` | Print current daemon state as JSON |
 | `uv run ubuntu-gemini-app chat` | Run a single immediate session (`--text "..."` optional) |
@@ -157,6 +166,14 @@ risk_tier = "CONFIRM_REQUIRED"
 | `uv run ubuntu-gemini-app memory add <key> <value> [--category general]` | Save or update a personal memory in the local SQLite store |
 | `uv run ubuntu-gemini-app memory delete <key>` | Delete a saved memory by key |
 | `uv run ubuntu-gemini-app memory clear` | Remove all saved personal memories |
+
+## Companion Window, Visual Confirmation & Voice Dictation
+
+- **Companion Activity Window:** Click **Open Activity & Captions** in the Ubuntu Top Bar menu to open the single-instance GTK4 + Libadwaita window with:
+  - **Live Tab:** Real-time `You:` and `Gemini:` caption bubbles, one-click **Copy Last Response**, and clickable **Open** / **Copy** action chips for URLs, backtick code snippets, and local home paths.
+  - **Visual SafetyGate Banner:** Whenever a `CONFIRM_REQUIRED` action is staged (and `AUTO_SHOW_CONFIRM_CARD=true`), the Companion Window automatically pops up with an orange **Confirm Action** banner and **Approve** / **Cancel** buttons (also mirrored in the Top Bar menu). Clicking Approve or Cancel executes/cancels immediately over IPC and notifies the active `gemini-4-live` session so Gemini acknowledges it naturally without re-asking.
+  - **History Tab:** Browse past sessions saved in `~/.local/share/ubuntu-gemini-app/history.db`, inspect turns, and click **Continue This Chat** to resume with context injected via `send_client_content`.
+- **Voice Dictation ("Polish & Paste"):** Press your `Super+Shift+D` shortcut (or click **Dictate Text** in the Top Bar / **Dictate** in the Companion Window) to stream 16 kHz audio to `gemini-transcribe-live-1` (`SMART` mode removes filler words and adds clean punctuation). Press the shortcut again or pause for `DICTATION_SILENCE_TIMEOUT_SECONDS` (default `6.0`s) to finalize; text is copied to your Wayland clipboard (`wl-copy`) with a desktop notification (*"Dictation copied — press Ctrl+V"*). Set `DICTATION_DELIVERY=type` to try typing via `ydotool` / `wtype` with automatic clipboard fallback.
 
 ## Vision, Screen Sharing & Smart Audio
 
@@ -178,6 +195,14 @@ See [`.env.example`](.env.example) for the complete list:
 - `VISION_MAX_WIDTH` — Max screenshot width in pixels before JPEG streaming (`320`–`2560`, default `1280`).
 - `SCREEN_SHARE_FPS` — Frame rate for continuous screen sharing (`0.2`–`2.0`, default `1.0`).
 - `MEMORY_DB_PATH` — Local SQLite database path for personal memory (default `~/.local/share/ubuntu-gemini-app/memory.db`, `0600` permissions).
+- `HISTORY_DB_PATH` — Local SQLite database path for conversation transcripts (default `~/.local/share/ubuntu-gemini-app/history.db`, `0600` permissions).
+- `HISTORY_MAX_SESSIONS` — Maximum number of saved conversation sessions before oldest are pruned (default `100`).
+- `AUTO_SHOW_CONFIRM_CARD` — Automatically open/focus the Companion Window when a `CONFIRM_REQUIRED` action is staged (default `true`).
+- `DICTATION_MODEL` — Live transcription model for Voice Dictation (default `gemini-transcribe-live-1`).
+- `DICTATION_MODE` — `SMART` (filler removal & formatting, default) or `VERBATIM`.
+- `DICTATION_DELIVERY` — `clipboard` (`wl-copy` + desktop notification, default on GNOME Wayland) or `type` (`ydotool` / `wtype` with clipboard fallback).
+- `DICTATION_CUSTOM_VOCABULARY` — Optional comma-separated vocabulary terms (up to 1,000) for dictation.
+- `DICTATION_SILENCE_TIMEOUT_SECONDS` — Auto-finalize dictation after silence following speech (default `6.0` s).
 - `WAKE_WORD_MODEL` — Default `hey_jarvis` (or path to a custom `.onnx` model).
 - `ECHO_PROTECTION` — `auto` (PipeWire AEC + RMS barge-in gate for speakers), `half_duplex` (strict mic mute while speaking), or `off` (full-duplex for headphones).
 - `AUTO_DETECT_HEADPHONES` — Automatically use full-duplex (`off`) when headphones/Bluetooth headsets are active and `ECHO_PROTECTION=auto` (default `true`).
@@ -198,5 +223,5 @@ uv run pytest -v
 - Never commit `.env` or OAuth JSON/token files (all are excluded in [`.gitignore`](.gitignore)).
 - Local file tools strictly resolve symlinks and reject any path outside `ALLOWED_DIRS`.
 - The Chrome Extension Bridge communicates strictly via Chrome Native Messaging (authenticated by extension ID) and a user-only `0600` Unix domain socket in `$XDG_RUNTIME_DIR` — no TCP port is opened, password input values are never read, and high-impact clicks/submissions/JS evaluations require spoken confirmation.
-- Local personal memory is stored solely on disk at `~/.local/share/ubuntu-gemini-app/memory.db` inside a `0700` directory with `0600` file permissions and can be inspected or cleared anytime via `ubuntu-gemini-app memory`.
+- Local personal memory (`memory.db`) and conversation transcripts (`history.db`) are stored solely on disk in `~/.local/share/ubuntu-gemini-app/` (`0700` directory, `0600` files) and can be inspected or cleared anytime via `ubuntu-gemini-app memory` and `ubuntu-gemini-app history`.
 - Google OAuth refresh tokens are stored in GNOME Keyring (Secret Service) with a `0600` fallback file.

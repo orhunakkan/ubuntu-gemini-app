@@ -174,6 +174,7 @@ class TopBarIndicator:
 
         self.state = "Idle"
         self.detail = "Say 'hey_jarvis' or press hotkey"
+        self.pending_token: str | None = None
         self.pending_summary: str | None = None
         self.muted = False
         self.screen_sharing = False
@@ -312,46 +313,77 @@ class TopBarIndicator:
             status_text = status_text[:55] + "…"
         mute_label = "Unmute Microphone" if self.muted else "Mute Microphone"
         share_label = "Stop Screen Share" if self.screen_sharing else "Share Screen"
-        return {
+        items: dict[int, dict[str, GLib.Variant]] = {
             1: {
                 "label": GLib.Variant("s", status_text),
                 "enabled": GLib.Variant("b", False),
                 "visible": GLib.Variant("b", True),
             },
-            2: {
-                "type": GLib.Variant("s", "separator"),
-                "visible": GLib.Variant("b", True),
-            },
-            3: {
-                "label": GLib.Variant("s", "Talk Now"),
-                "enabled": GLib.Variant("b", True),
-                "visible": GLib.Variant("b", True),
-            },
-            4: {
-                "label": GLib.Variant("s", mute_label),
-                "enabled": GLib.Variant("b", True),
-                "visible": GLib.Variant("b", True),
-            },
-            5: {
-                "label": GLib.Variant("s", share_label),
-                "enabled": GLib.Variant("b", True),
-                "visible": GLib.Variant("b", True),
-            },
-            6: {
-                "label": GLib.Variant("s", "Stop Conversation"),
-                "enabled": GLib.Variant("b", self.state not in ("Idle", "Muted")),
-                "visible": GLib.Variant("b", True),
-            },
-            7: {
-                "type": GLib.Variant("s", "separator"),
-                "visible": GLib.Variant("b", True),
-            },
-            8: {
-                "label": GLib.Variant("s", "Restart Voice Service"),
-                "enabled": GLib.Variant("b", True),
-                "visible": GLib.Variant("b", True),
-            },
         }
+        if self.pending_summary:
+            items[10] = {
+                "label": GLib.Variant("s", "✓ Approve Pending Action"),
+                "enabled": GLib.Variant("b", True),
+                "visible": GLib.Variant("b", True),
+            }
+            items[11] = {
+                "label": GLib.Variant("s", "✕ Cancel Pending Action"),
+                "enabled": GLib.Variant("b", True),
+                "visible": GLib.Variant("b", True),
+            }
+        items.update(
+            {
+                2: {
+                    "type": GLib.Variant("s", "separator"),
+                    "visible": GLib.Variant("b", True),
+                },
+                3: {
+                    "label": GLib.Variant("s", "Talk Now"),
+                    "enabled": GLib.Variant("b", True),
+                    "visible": GLib.Variant("b", True),
+                },
+                12: {
+                    "label": GLib.Variant("s", "Continue Last Chat"),
+                    "enabled": GLib.Variant("b", True),
+                    "visible": GLib.Variant("b", True),
+                },
+                13: {
+                    "label": GLib.Variant("s", "Dictate Text"),
+                    "enabled": GLib.Variant("b", True),
+                    "visible": GLib.Variant("b", True),
+                },
+                14: {
+                    "label": GLib.Variant("s", "Open Activity & Captions"),
+                    "enabled": GLib.Variant("b", True),
+                    "visible": GLib.Variant("b", True),
+                },
+                4: {
+                    "label": GLib.Variant("s", mute_label),
+                    "enabled": GLib.Variant("b", True),
+                    "visible": GLib.Variant("b", True),
+                },
+                5: {
+                    "label": GLib.Variant("s", share_label),
+                    "enabled": GLib.Variant("b", True),
+                    "visible": GLib.Variant("b", True),
+                },
+                6: {
+                    "label": GLib.Variant("s", "Stop Conversation"),
+                    "enabled": GLib.Variant("b", self.state not in ("Idle", "Muted")),
+                    "visible": GLib.Variant("b", True),
+                },
+                7: {
+                    "type": GLib.Variant("s", "separator"),
+                    "visible": GLib.Variant("b", True),
+                },
+                8: {
+                    "label": GLib.Variant("s", "Restart Voice Service"),
+                    "enabled": GLib.Variant("b", True),
+                    "visible": GLib.Variant("b", True),
+                },
+            }
+        )
+        return items
 
     def _build_layout_tuple(self, parent_id: int) -> tuple:
         items = self._menu_items()
@@ -424,6 +456,18 @@ class TopBarIndicator:
             self._send_cmd("toggle_screen_share")
         elif item_id == 6:
             self._send_cmd("stop")
+        elif item_id == 10:
+            extra = {"token": self.pending_token} if self.pending_token else None
+            self._send_cmd("confirm_pending", extra)
+        elif item_id == 11:
+            extra = {"token": self.pending_token} if self.pending_token else None
+            self._send_cmd("cancel_pending", extra)
+        elif item_id == 12:
+            self._send_cmd("trigger_continue")
+        elif item_id == 13:
+            self._send_cmd("toggle_dictation")
+        elif item_id == 14:
+            self._send_cmd("open_companion")
         elif item_id == 8:
             subprocess.Popen(
                 ["systemctl", "--user", "restart", "ubuntu-gemini-app.service"],
@@ -435,12 +479,13 @@ class TopBarIndicator:
 
     # --- IPC bridge ---
 
-    def _send_cmd(self, cmd: str) -> None:
+    def _send_cmd(self, cmd: str, extra: dict | None = None) -> None:
         try:
+            payload = {"cmd": cmd, **(extra or {})}
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(2.0)
                 sock.connect(self.socket_path)
-                sock.sendall((json.dumps({"cmd": cmd}) + "\n").encode("utf-8"))
+                sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         except OSError:
             pass
 
@@ -471,6 +516,7 @@ class TopBarIndicator:
     def _apply_status(self, payload: dict) -> bool:
         self.state = str(payload.get("state", "Idle"))
         self.detail = str(payload.get("detail", "Ready"))
+        self.pending_token = payload.get("pending_token")
         self.pending_summary = payload.get("pending_summary")
         self.muted = bool(payload.get("muted", False))
         self.screen_sharing = bool(payload.get("screen_sharing", False))

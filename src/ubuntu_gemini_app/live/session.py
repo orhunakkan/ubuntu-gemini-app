@@ -65,6 +65,8 @@ class GeminiLiveSession:
         client_factory: Callable[[str], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
         memory_store: Any | None = None,
+        transcript_store: Any | None = None,
+        prior_turns: list[dict[str, Any]] | None = None,
         echo_protection_override: str | None = None,
     ) -> None:
         self.settings = settings
@@ -74,6 +76,12 @@ class GeminiLiveSession:
         self._client_factory = client_factory or self._default_client_factory
         self._clock = clock
         self._memory_store = memory_store
+        self._transcript_store = transcript_store
+        self._prior_turns: list[dict[str, Any]] = list(prior_turns or [])
+        self._prior_turns_injected = False
+        self._history_session_id: str | None = None
+        self._turn_user_recorded = False
+        self._turn_model_recorded = False
         self._echo_protection = (
             echo_protection_override
             if echo_protection_override is not None
@@ -212,6 +220,63 @@ class GeminiLiveSession:
     def _touch(self) -> None:
         self._last_activity = self._clock()
 
+    def _record_turn(
+        self,
+        role: str,
+        text: str,
+        *,
+        tool_name: str | None = None,
+        tool_summary: str | None = None,
+    ) -> None:
+        if self._transcript_store is None or self._history_session_id is None:
+            return
+        try:
+            self._transcript_store.append_turn(
+                self._history_session_id,
+                role,
+                text,
+                tool_name=tool_name,
+                tool_summary=tool_summary,
+            )
+        except Exception as exc:
+            logger.warning("Failed recording %s turn to transcript store: %s", role, exc)
+
+    def _flush_user_turn(self) -> None:
+        if self._last_user_transcript and not self._turn_user_recorded:
+            self._record_turn("user", self._last_user_transcript)
+            self._turn_user_recorded = True
+
+    def _flush_model_turn(self) -> None:
+        if self._last_model_transcript and not self._turn_model_recorded:
+            self._record_turn("model", self._last_model_transcript)
+            self._turn_model_recorded = True
+
+    async def notify_external_confirmation(
+        self,
+        action_status: str,
+        summary: str,
+        detail: str = "",
+    ) -> None:
+        """Inform the active Live session when the user approves/cancels via the desktop UI."""
+        if self._live_session is None:
+            return
+        status_norm = action_status.strip().lower()
+        extra = f" Result: {detail.strip()}" if detail and detail.strip() else ""
+        if status_norm in ("approved", "executed", "confirmed"):
+            notice = (
+                f"[Desktop UI confirmation: User APPROVED '{summary}'. "
+                f"The action has already been executed.{extra}] "
+                "Acknowledge briefly and do not ask for confirmation again."
+            )
+        else:
+            notice = (
+                f"[Desktop UI confirmation: User CANCELLED '{summary}'. "
+                f"The action was cancelled.{extra}] "
+                "Acknowledge briefly and do not execute it."
+            )
+        await self._live_session.send_realtime_input(text=notice)
+        self._touch()
+
     def request_stop(self) -> None:
         """Signal the active Live session to close cleanly."""
         self._active = False
@@ -314,7 +379,17 @@ class GeminiLiveSession:
         self._goodbye_requested = False
         self._last_user_transcript = ""
         self._last_model_transcript = ""
+        self._turn_user_recorded = False
+        self._turn_model_recorded = False
+        self._prior_turns_injected = False
         self._touch()
+
+        if self._transcript_store is not None:
+            try:
+                self._history_session_id = self._transcript_store.start_session()
+            except Exception as exc:
+                logger.warning("Failed starting transcript history session: %s", exc)
+                self._history_session_id = None
 
         if play_chimes and self.audio is not None:
             await self.audio.write_audio(
@@ -344,6 +419,15 @@ class GeminiLiveSession:
             raise
         finally:
             self._active = False
+            self._flush_user_turn()
+            self._flush_model_turn()
+            if self._transcript_store is not None and self._history_session_id is not None:
+                try:
+                    self._transcript_store.end_session(self._history_session_id)
+                except Exception as exc:
+                    logger.warning("Failed finalizing transcript history session: %s", exc)
+                finally:
+                    self._history_session_id = None
             await self.stop_screen_share()
             await self._cancel_all_tools()
             if play_chimes and self.audio is not None:
@@ -369,10 +453,30 @@ class GeminiLiveSession:
         ) as session:
             self._live_session = session
             try:
+                if self._prior_turns and not self._prior_turns_injected:
+                    content_turns: list[types.Content] = []
+                    for turn in self._prior_turns:
+                        role = str(turn.get("role", "")).strip().lower()
+                        text = str(turn.get("text", "")).strip()
+                        if role not in ("user", "model") or not text:
+                            continue
+                        content_turns.append(
+                            types.Content(role=role, parts=[types.Part(text=text)])
+                        )
+                    if content_turns:
+                        await session.send_client_content(
+                            turns=content_turns,
+                            turn_complete=False,
+                        )
+                        self._touch()
+                    self._prior_turns_injected = True
                 if on_connected is not None:
                     await on_connected(self)
                 if initial_text:
                     self._touch()
+                    self._last_user_transcript = initial_text
+                    self._record_turn("user", initial_text)
+                    self._turn_user_recorded = True
                     self._emit_status(AgentState.THINKING, initial_text)
                     await session.send_realtime_input(text=initial_text)
 
@@ -526,11 +630,17 @@ class GeminiLiveSession:
         if in_tx and getattr(in_tx, "text", None):
             self._touch()
             if self._model_speaking_turn:
+                self._flush_model_turn()
                 self._last_user_transcript = ""
+                self._turn_user_recorded = False
                 self._model_speaking_turn = False
+            elif self._turn_user_recorded:
+                self._last_user_transcript = ""
+                self._turn_user_recorded = False
             self._last_user_transcript = _append_transcript(
                 self._last_user_transcript, in_tx.text
             )
+            self._turn_user_recorded = False
             if _GOODBYE_RE.search(self._last_user_transcript):
                 self._goodbye_requested = True
             self._emit_status(self._current_state, self._last_user_transcript)
@@ -538,12 +648,15 @@ class GeminiLiveSession:
         out_tx = getattr(content, "output_transcription", None)
         if out_tx and getattr(out_tx, "text", None):
             self._touch()
-            if not self._model_speaking_turn:
+            if not self._model_speaking_turn or self._turn_model_recorded:
+                self._flush_user_turn()
                 self._last_model_transcript = ""
+                self._turn_model_recorded = False
                 self._model_speaking_turn = True
             self._last_model_transcript = _append_transcript(
                 self._last_model_transcript, out_tx.text
             )
+            self._turn_model_recorded = False
             self._emit_status(AgentState.SPEAKING, self._last_model_transcript)
 
         # 3. Process ALL parts in model_turn (audio chunks may share turn with other parts)
@@ -553,6 +666,8 @@ class GeminiLiveSession:
                 inline = getattr(part, "inline_data", None)
                 if inline and getattr(inline, "data", None):
                     self._touch()
+                    if not self._model_speaking_turn:
+                        self._flush_user_turn()
                     if self._current_state != AgentState.SPEAKING:
                         self._emit_status(AgentState.SPEAKING, self._last_model_transcript)
                     if self.audio is not None:
@@ -580,6 +695,8 @@ class GeminiLiveSession:
 
         if is_idle:
             self._touch()
+            self._flush_user_turn()
+            self._flush_model_turn()
             self._model_speaking_turn = False
             if self._goodbye_requested:
                 # Allow short drain for final goodbye audio
@@ -600,6 +717,18 @@ class GeminiLiveSession:
         call_args = dict(call.args or {})
         try:
             result = await self.registry.dispatch(call_name, call_args)
+            tool_summary = str(
+                result.get("summary")
+                or result.get("error")
+                or result.get("message")
+                or f"{call_name}: {result.get('status', 'ok')}"
+            )[:240]
+            self._record_turn(
+                "tool",
+                tool_summary,
+                tool_name=call_name,
+                tool_summary=tool_summary,
+            )
             if result.get("status") == "confirmation_required":
                 if self.audio is not None:
                     await self.audio.write_audio(
