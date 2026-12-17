@@ -68,6 +68,7 @@ class GeminiLiveSession:
         memory_store: Any | None = None,
         transcript_store: Any | None = None,
         routine_manager: Any | None = None,
+        location_provider: Any | None = None,
         prior_turns: list[dict[str, Any]] | None = None,
         echo_protection_override: str | None = None,
         manual_vad: bool = False,
@@ -83,6 +84,7 @@ class GeminiLiveSession:
         self._memory_store = memory_store
         self._transcript_store = transcript_store
         self._routine_manager = routine_manager
+        self._location_provider = location_provider
         self._usage_tracker = usage_tracker
         self._prior_turns: list[dict[str, Any]] = list(prior_turns or [])
         self._prior_turns_injected = False
@@ -230,6 +232,13 @@ class GeminiLiveSession:
             except Exception as exc:
                 logger.warning("Failed loading default routines for system prompt: %s", exc)
 
+        location_block = ""
+        if self._location_provider is not None:
+            try:
+                location_block = self._location_provider.format_for_prompt()
+            except Exception as exc:
+                logger.warning("Failed loading location for system prompt: %s", exc)
+
         kwargs: dict[str, Any] = {
             "response_modalities": [types.Modality.AUDIO],
             "system_instruction": types.Content(
@@ -238,6 +247,7 @@ class GeminiLiveSession:
                         text=build_system_prompt(
                             memory_block=memory_block,
                             routines_block=routines_block,
+                            location_block=location_block,
                         )
                     )
                 ]

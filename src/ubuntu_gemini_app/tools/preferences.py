@@ -49,6 +49,8 @@ class PreferencesPlugin(ToolPlugin):
                 "allowed_dirs": [str(p) for p in self.settings.allowed_dir_paths],
                 "ui_mode": self.settings.ui_mode,
                 "browser_backend": self.settings.browser_backend,
+                "location_mode": self.settings.location_mode,
+                "user_location": self.settings.user_location,
             },
             "curated_voices": list(CURATED_VOICES),
         }

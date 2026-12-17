@@ -51,6 +51,15 @@ class Settings(BaseSettings):
     )
     enable_google_search: bool = Field(default=True, alias="ENABLE_GOOGLE_SEARCH")
 
+    # Location awareness (Ubuntu GeoClue2 + HTTPS IP fallback or manual override)
+    location_mode: Literal["auto", "manual", "off"] = Field(
+        default="auto", alias="LOCATION_MODE"
+    )
+    user_location: str = Field(default="", alias="USER_LOCATION")
+    location_cache_ttl_seconds: float = Field(
+        default=900.0, alias="LOCATION_CACHE_TTL_SECONDS", ge=60.0, le=86400.0
+    )
+
     # Vision & screen sharing
     enable_vision: bool = Field(default=True, alias="ENABLE_VISION")
     enable_proactive_video: bool = Field(default=False, alias="ENABLE_PROACTIVE_VIDEO")

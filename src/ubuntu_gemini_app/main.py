@@ -52,6 +52,7 @@ from ubuntu_gemini_app.tools.chrome_bridge import (
     get_extension_id_from_manifest,
     install_native_messaging_manifests,
 )
+from ubuntu_gemini_app.tools.location import LocationPlugin, LocationProvider
 from ubuntu_gemini_app.tools.preferences import PreferencesPlugin
 from ubuntu_gemini_app.tools.registry import ToolRegistry
 from ubuntu_gemini_app.tools.routines import RoutineManager, RoutinesPlugin
@@ -103,6 +104,7 @@ def build_default_registry(
     routine_manager: RoutineManager | None = None,
     audit_logger: AuditLogger | None = None,
     file_manager: Any | None = None,
+    location_provider: LocationProvider | None = None,
     on_settings_updated: Callable[[dict[str, Any], bool], dict[str, Any] | None] | None = None,
     get_active_session: Callable[[], Any | None] | None = None,
 ) -> ToolRegistry:
@@ -204,6 +206,15 @@ def build_default_registry(
         )
     )
 
+    # Location awareness plugin (GeoClue2, HTTPS IP fallback, manual override)
+    loc_provider = location_provider or LocationProvider(settings)
+    registry.register_plugin(
+        LocationPlugin(
+            loc_provider,
+            on_settings_updated=on_settings_updated,
+        )
+    )
+
     # Persistent spoken reminders plugin
     rem_store = reminder_store or ReminderStore(settings.reminders_path)
     registry.register_plugin(RemindersPlugin(rem_store))
@@ -267,6 +278,7 @@ class VoiceAgentDaemon:
         except ImportError:
             self._file_manager = None
         self._reminder_store = ReminderStore(settings.reminders_path)
+        self._location_provider = LocationProvider(settings)
         self._proactive = ProactiveAnnouncementManager(
             settings,
             get_audio=lambda: self._audio,
@@ -287,6 +299,7 @@ class VoiceAgentDaemon:
             reminder_store=self._reminder_store,
             audit_logger=self._audit_logger,
             file_manager=self._file_manager,
+            location_provider=self._location_provider,
             on_settings_updated=self._apply_preference_updates,
             get_active_session=lambda: self._active_session,
         )
@@ -341,6 +354,14 @@ class VoiceAgentDaemon:
             self._file_manager.allowed_dirs = list(self.settings.allowed_dir_paths)
         if self._wake_detector is not None and "wake_word_threshold" in updates:
             self._wake_detector.threshold = self.settings.wake_word_threshold
+        if "location_mode" in updates or "user_location" in updates:
+            self._location_provider.invalidate_cache()
+            if (
+                self.settings.location_mode == "auto"
+                and not (self.settings.user_location or "").strip()
+            ):
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(self._warm_location_cache())
         if self._active_session is not None:
             if "echo_protection" in updates:
                 self._active_session.set_echo_protection(self.settings.echo_protection)
@@ -359,6 +380,23 @@ class VoiceAgentDaemon:
             "settings": get_sanitized_settings(self.settings),
             "restart_required": restart_required,
         }
+
+    async def _warm_location_cache(self) -> None:
+        """Warm up auto-detected location in the background so wake-ups stay instant."""
+        if self.settings.location_mode == "off":
+            return
+        try:
+            res = await self._location_provider.aget_location(refresh=False)
+            loc = res.get("location") or {}
+            if loc:
+                logger.info(
+                    "Location ready: %s (source=%s, mode=%s)",
+                    loc.get("formatted", "unknown"),
+                    loc.get("source", "unknown"),
+                    self.settings.location_mode,
+                )
+        except Exception as exc:
+            logger.debug("Background location warmup failed: %s", exc)
 
     async def _launch_preferences_window(self) -> dict[str, Any]:
         """Launch or focus the standalone GTK4 + Libadwaita Preferences Window subprocess."""
@@ -505,6 +543,10 @@ class VoiceAgentDaemon:
                 return {"ok": False, "error": str(exc)}
         if cmd == "open_preferences":
             return await self._launch_preferences_window()
+        if cmd == "get_location":
+            refresh = bool(payload.get("refresh", False))
+            res = await self._location_provider.aget_location(refresh=refresh)
+            return {"ok": True, **res}
         if cmd == "get_audit_log":
             limit = max(1, min(500, int(payload.get("limit") or 50)))
             tool_name = payload.get("tool_name")
@@ -804,6 +846,7 @@ class VoiceAgentDaemon:
         proactive_task = asyncio.create_task(
             self._proactive.run_background_loops(self._stop_event)
         )
+        location_warmup_task = asyncio.create_task(self._warm_location_cache())
 
         try:
             while not self._stop_event.is_set():
@@ -896,6 +939,7 @@ class VoiceAgentDaemon:
                     memory_store=self._memory_store,
                     transcript_store=self._transcript_store,
                     routine_manager=self._routine_manager,
+                    location_provider=self._location_provider,
                     prior_turns=prior_turns,
                     echo_protection_override=effective_echo,
                     manual_vad=ptt_mode,
@@ -919,10 +963,19 @@ class VoiceAgentDaemon:
                     self._active_session = None
                     if detector is not None:
                         detector.reset()
+                    if (
+                        self.settings.location_mode == "auto"
+                        and not (self.settings.user_location or "").strip()
+                        and not self._location_provider.is_cache_fresh()
+                    ):
+                        location_warmup_task = asyncio.create_task(self._warm_location_cache())
         finally:
             proactive_task.cancel()
+            location_warmup_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await proactive_task
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await location_warmup_task
             if self._mcp_bridge is not None:
                 with contextlib.suppress(Exception):
                     await self._mcp_bridge.close()
@@ -1006,6 +1059,20 @@ def _cmd_check(settings: Settings) -> int:
         f"(voice={settings.gemini_live_voice}, thinking={settings.gemini_thinking_level})"
     )
     print(f"[INFO] Google Search grounding: {'enabled' if settings.enable_google_search else 'disabled'}")
+    loc_provider = LocationProvider(settings)
+    loc_res = loc_provider.get_location(refresh=False)
+    loc_info = loc_res.get("location") or {}
+    if loc_res.get("status") == "ok" and loc_info:
+        print(
+            f"[OK] Location: {loc_info.get('formatted', 'unknown')} "
+            f"(mode={settings.location_mode}, source={loc_info.get('source', 'unknown')}, "
+            f"tz={loc_info.get('timezone') or 'unknown'})"
+        )
+    else:
+        print(
+            f"[INFO] Location: mode={settings.location_mode} "
+            f"({loc_res.get('message') or loc_res.get('status', 'unavailable')})"
+        )
     print(
         f"[INFO] Activation mode: {settings.activation_mode} "
         f"(wake_word={settings.wake_word_model}, threshold={settings.wake_word_threshold})"
@@ -1469,6 +1536,89 @@ def _cmd_usage(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_location(settings: Settings, args: argparse.Namespace) -> int:
+    set_loc = getattr(args, "set", None)
+    mode = getattr(args, "mode", None)
+    refresh = bool(getattr(args, "refresh", False))
+    as_json = bool(getattr(args, "json", False))
+
+    updates: dict[str, Any] = {}
+    if set_loc is not None:
+        cleaned = str(set_loc).strip()
+        if not cleaned:
+            print("--set requires a non-empty location string.", file=sys.stderr)
+            return 2
+        updates["user_location"] = cleaned
+        updates["location_mode"] = mode or "manual"
+    elif mode is not None:
+        updates["location_mode"] = mode
+        if mode == "auto":
+            updates["user_location"] = ""
+
+    if updates:
+        applied_via_ipc = False
+        try:
+            resp = send_ipc_command(
+                settings.ipc_socket_path,
+                "update_settings",
+                extra={"updates": updates},
+            )
+            if resp.get("ok"):
+                applied_via_ipc = True
+        except OSError:
+            applied_via_ipc = False
+
+        if not applied_via_ipc:
+            try:
+                saved = save_preferences(settings.preferences_path, updates)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            for k, v in saved.items():
+                setattr(settings, k, v)
+        else:
+            for k, v in updates.items():
+                setattr(settings, k, v)
+        refresh = True
+
+    result: dict[str, Any]
+    try:
+        ipc_resp = send_ipc_command(
+            settings.ipc_socket_path,
+            "get_location",
+            extra={"refresh": refresh},
+        )
+        if ipc_resp.get("ok"):
+            result = {k: v for k, v in ipc_resp.items() if k != "ok"}
+        else:
+            result = LocationProvider(settings).get_location(refresh=refresh)
+    except OSError:
+        result = LocationProvider(settings).get_location(refresh=refresh)
+
+    if as_json:
+        print(json.dumps(result, indent=2))
+        return 0
+
+    status = result.get("status")
+    if status == "ok":
+        loc = result.get("location") or {}
+        print(f"Location: {loc.get('formatted', 'Unknown')}")
+        print(f"Mode:     {result.get('location_mode', settings.location_mode)}")
+        print(f"Source:   {loc.get('source', 'unknown')}")
+        if loc.get("latitude") is not None and loc.get("longitude") is not None:
+            acc = loc.get("accuracy_meters")
+            acc_str = f" (±{acc:.0f}m)" if isinstance(acc, (int, float)) and acc > 0 else ""
+            print(f"Coords:   {loc['latitude']}, {loc['longitude']}{acc_str}")
+        if loc.get("timezone"):
+            print(f"Timezone: {loc['timezone']}")
+        return 0
+
+    print(f"Location status: {status} (mode={result.get('location_mode', settings.location_mode)})")
+    if result.get("message"):
+        print(result["message"])
+    return 0
+
+
 def cli(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1504,6 +1654,16 @@ def cli(argv: list[str] | None = None) -> int:
     usage_p = sub.add_parser("usage", help="Show Gemini Live session duration and token usage summary")
     usage_p.add_argument("--days", type=int, default=30, help="Rolling summary window in days (default 30)")
     usage_p.add_argument("--json", action="store_true", help="Output usage summary as JSON")
+    loc_p = sub.add_parser("location", help="Inspect or configure location awareness (auto, manual, off)")
+    loc_p.add_argument("--refresh", action="store_true", help="Force live location re-detection")
+    loc_p.add_argument("--set", default=None, help="Set a manual location (e.g. 'Chicago, IL')")
+    loc_p.add_argument(
+        "--mode",
+        choices=["auto", "manual", "off"],
+        default=None,
+        help="Switch location mode (auto, manual, or off)",
+    )
+    loc_p.add_argument("--json", action="store_true", help="Output location info as JSON")
     cont_p = sub.add_parser("continue", help="Wake the daemon and continue the last conversation")
     cont_p.add_argument("--session", default=None, help="Optional specific session ID to continue")
     sub.add_parser(
@@ -1628,6 +1788,8 @@ def cli(argv: list[str] | None = None) -> int:
         return _cmd_audit(settings, args)
     if command == "usage":
         return _cmd_usage(settings, args)
+    if command == "location":
+        return _cmd_location(settings, args)
     if command == "continue":
         extra = {"session_id": args.session} if getattr(args, "session", None) else None
         try:
@@ -1713,6 +1875,10 @@ def cli(argv: list[str] | None = None) -> int:
             )
             audit_logger = AuditLogger(settings.audit_db_path)
             usage_tracker = UsageTracker(settings.usage_db_path)
+            loc_provider = LocationProvider(settings)
+            if settings.location_mode != "off":
+                with contextlib.suppress(Exception):
+                    await loc_provider.aget_location(refresh=False)
             audio_env = AudioEnvironmentController()
             effective_echo, _echo_reason = audio_env.resolve_echo_protection(
                 settings.echo_protection,
@@ -1732,6 +1898,7 @@ def cli(argv: list[str] | None = None) -> int:
                 frame_sender=_send_chat_frame,
                 screen_share_controller=_SessionScreenShareProxy(lambda: session_ref[0]),
                 audit_logger=audit_logger,
+                location_provider=loc_provider,
                 get_active_session=lambda: session_ref[0],
             )
             session = GeminiLiveSession(
@@ -1741,6 +1908,7 @@ def cli(argv: list[str] | None = None) -> int:
                 on_status=lambda ev: print(f"[{ev.state.value}] {ev.detail}"),
                 memory_store=mem_store,
                 transcript_store=hist_store,
+                location_provider=loc_provider,
                 echo_protection_override=effective_echo,
                 usage_tracker=usage_tracker,
             )

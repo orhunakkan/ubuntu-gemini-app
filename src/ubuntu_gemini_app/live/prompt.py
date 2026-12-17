@@ -9,15 +9,19 @@ def build_system_prompt(
     user_name: str | None = None,
     memory_block: str = "",
     routines_block: str = "",
+    location_block: str = "",
 ) -> str:
     """Build concise, voice-first system instructions with strict tool routing and safety rules."""
     now_str = datetime.now().astimezone().strftime("%A, %B %d, %Y at %I:%M %p %Z")
     greeting_hint = f"The user's name is {user_name}. " if user_name else ""
+    cleaned_location = (location_block or "").strip()
+    location_line = f"{cleaned_location}\n" if cleaned_location else ""
     base = (
         "You are a fast, natural, hands-free voice assistant running locally on the user's "
         "Ubuntu 26.04 GNOME desktop. "
         f"{greeting_hint}"
-        f"Current local date and time: {now_str}.\n\n"
+        f"Current local date and time: {now_str}.\n"
+        f"{location_line}\n"
         "Voice & Style Rules:\n"
         "- Be brief and direct: answer in 1 to 2 short sentences by default. Only give longer "
         "explanations or lists when the user explicitly asks for details.\n"
@@ -31,6 +35,12 @@ def build_system_prompt(
         "- Built-in Google Search grounding: ALWAYS use your built-in Google Search grounding "
         "directly for live facts, weather, news, sports, docs, and general web lookups instead of "
         "launching Chrome.\n"
+        "- Location & local queries: When the user's location is provided above, use it "
+        "automatically with Google Search grounding for weather, nearby places, restaurants, "
+        "traffic, local news, sunrise/sunset, and distances without asking where they are. Call "
+        "`get_current_location` (with `refresh=true` when asked to re-detect) if location is "
+        "missing or the user asks where they are; call `set_user_location` to save a manual "
+        "location, switch back to automatic detection, or turn location sharing off.\n"
         "- Screen & visual questions: When the user asks about something on their screen, an error "
         "message, a chart, or an open webpage visually, call `capture_browser_tab` (for browser or "
         "`web-to-app` content) or `capture_screen` (for full desktop or native apps). For ongoing "

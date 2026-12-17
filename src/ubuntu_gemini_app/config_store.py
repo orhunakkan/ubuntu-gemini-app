@@ -29,6 +29,8 @@ EDITABLE_PREF_KEYS: tuple[str, ...] = (
     "allowed_dirs",
     "ui_mode",
     "browser_backend",
+    "location_mode",
+    "user_location",
 )
 
 EDITABLE_PREF_KEY_SET: frozenset[str] = frozenset(EDITABLE_PREF_KEYS)

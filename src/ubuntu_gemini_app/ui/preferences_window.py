@@ -55,6 +55,7 @@ THINKING_LEVELS: list[str] = ["minimal", "low", "medium", "high"]
 ACTIVATION_MODES: list[str] = ["hybrid", "wake_word", "push_to_talk"]
 ECHO_MODES: list[str] = ["auto", "half_duplex", "off"]
 BROWSER_BACKENDS: list[str] = ["auto", "extension", "cdp"]
+LOCATION_MODES: list[str] = ["auto", "manual", "off"]
 CUSTOM_VOICE_LABEL = "Custom…"
 
 
@@ -98,6 +99,9 @@ class PreferencesApp(Adw.Application):
         self._custom_voice_row: Adw.EntryRow | None = None
         self._thinking_combo: Adw.ComboRow | None = None
         self._timeout_spin: Adw.SpinRow | None = None
+        self._location_mode_combo: Adw.ComboRow | None = None
+        self._manual_location_row: Adw.EntryRow | None = None
+        self._detected_location_row: Adw.ActionRow | None = None
 
         # Tab 2: Audio & Activation widgets
         self._activation_combo: Adw.ComboRow | None = None
@@ -199,6 +203,33 @@ class PreferencesApp(Adw.Application):
         group.add(self._timeout_spin)
 
         page.add(group)
+
+        loc_group = Adw.PreferencesGroup(
+            title="Location Awareness",
+            description="Share your location for weather, nearby places, and local questions.",
+        )
+
+        self._location_mode_combo = Adw.ComboRow(
+            title="Location Mode",
+            subtitle="auto (Ubuntu GeoClue2 + IP fallback), manual, or off",
+        )
+        self._location_mode_combo.set_model(Gtk.StringList.new(LOCATION_MODES))
+        loc_group.add(self._location_mode_combo)
+
+        self._manual_location_row = Adw.EntryRow(title="Manual Location (e.g. Chicago, IL)")
+        loc_group.add(self._manual_location_row)
+
+        self._detected_location_row = Adw.ActionRow(
+            title="Active Location",
+            subtitle="Loading…",
+        )
+        loc_refresh_btn = Gtk.Button(label="Refresh")
+        loc_refresh_btn.set_valign(Gtk.Align.CENTER)
+        loc_refresh_btn.connect("clicked", lambda *_: self._refresh_location(force=True))
+        self._detected_location_row.add_suffix(loc_refresh_btn)
+        loc_group.add(self._detected_location_row)
+
+        page.add(loc_group)
         page.add(self._make_save_group())
         return page
 
@@ -435,7 +466,37 @@ class PreferencesApp(Adw.Application):
 
     def _load_all(self) -> None:
         self._send_ipc("get_settings", callback=self._apply_loaded_settings)
+        self._refresh_location(force=False)
         self._refresh_usage_and_audit()
+
+    def _refresh_location(self, *, force: bool = False) -> None:
+        if self._detected_location_row is not None and force:
+            self._detected_location_row.set_subtitle("Detecting location…")
+        self._send_ipc(
+            "get_location",
+            {"refresh": force},
+            callback=self._render_location,
+        )
+
+    def _render_location(self, resp: dict[str, Any]) -> None:
+        if self._detected_location_row is None:
+            return
+        if not resp.get("ok"):
+            self._detected_location_row.set_subtitle("Daemon offline")
+            return
+        status = resp.get("status")
+        if status == "disabled":
+            self._detected_location_row.set_subtitle("Disabled (location sharing is off)")
+            return
+        if status == "unconfigured":
+            self._detected_location_row.set_subtitle("Manual mode — enter a location above")
+            return
+        loc = resp.get("location") or {}
+        formatted = str(loc.get("formatted") or "Unknown")
+        source = str(loc.get("source") or "unknown")
+        tz = str(loc.get("timezone") or "")
+        extra = f" ({source}" + (f" · {tz}" if tz else "") + ")"
+        self._detected_location_row.set_subtitle(f"{formatted}{extra}")
 
     def _refresh_usage_and_audit(self) -> None:
         self._send_ipc("get_usage", {"days": 30}, callback=self._render_usage)
@@ -489,6 +550,14 @@ class PreferencesApp(Adw.Application):
         )
         if self._timeout_spin is not None:
             self._timeout_spin.set_value(float(cfg.get("inactivity_timeout_seconds", 25.0)))
+
+        self._select_combo(
+            self._location_mode_combo,
+            LOCATION_MODES,
+            str(cfg.get("location_mode", "auto")),
+        )
+        if self._manual_location_row is not None:
+            self._manual_location_row.set_text(str(cfg.get("user_location", "")))
 
         self._select_combo(
             self._activation_combo,
@@ -633,6 +702,13 @@ class PreferencesApp(Adw.Application):
         if self._timeout_spin is not None:
             updates["inactivity_timeout_seconds"] = float(self._timeout_spin.get_value())
 
+        if self._location_mode_combo is not None:
+            idx = int(self._location_mode_combo.get_selected())
+            updates["location_mode"] = LOCATION_MODES[min(idx, len(LOCATION_MODES) - 1)]
+
+        if self._manual_location_row is not None:
+            updates["user_location"] = self._manual_location_row.get_text().strip()
+
         if self._activation_combo is not None:
             idx = int(self._activation_combo.get_selected())
             updates["activation_mode"] = ACTIVATION_MODES[min(idx, len(ACTIVATION_MODES) - 1)]
@@ -671,6 +747,7 @@ class PreferencesApp(Adw.Application):
                     self._show_toast(f"Saved — restart daemon to apply {joined}")
                 else:
                     self._show_toast("Preferences saved")
+                self._refresh_location(force=False)
             else:
                 self._show_toast(f"Save failed: {resp.get('error', 'unknown error')}")
 
