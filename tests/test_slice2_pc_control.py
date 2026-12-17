@@ -309,7 +309,25 @@ async def test_scoped_files_and_safety_gated_delete(tmp_path: Path) -> None:
             return CommandResult(0, clipboard_buf[0], "")
         return CommandResult(1, "", "bad cmd")
 
-    mgr = ScopedFileManager(allowed_dirs=[docs, downloads], clipboard_runner=fake_clip)
+    trashed_entries: list[tuple[str, str]] = []
+
+    def fake_trash(argv: list[str], stdin_text: str | None) -> CommandResult:
+        if argv[:2] == ["gio", "trash"] and len(argv) == 3 and not argv[2].startswith("--"):
+            p = Path(argv[2])
+            if p.exists():
+                p.unlink()
+                trashed_entries.append((f"trash:///{p.name}", str(p)))
+            return CommandResult(0, "", "")
+        if argv[:3] == ["gio", "trash", "--list"]:
+            lines = "\n".join(f"{uri}\t{orig}" for uri, orig in trashed_entries)
+            return CommandResult(0, lines, "")
+        return CommandResult(1, "", "unexpected trash cmd")
+
+    mgr = ScopedFileManager(
+        allowed_dirs=[docs, downloads],
+        clipboard_runner=fake_clip,
+        trash_runner=fake_trash,
+    )
     reg = ToolRegistry()
     reg.register_plugin(LocalFilesPlugin(allowed_dirs=[docs, downloads], manager=mgr))
     reg.register_plugin(AppLauncherPlugin(AppIndexer(search_dirs=[])))

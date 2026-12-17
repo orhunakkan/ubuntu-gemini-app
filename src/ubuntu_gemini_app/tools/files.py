@@ -23,9 +23,12 @@ class ScopedFileManager:
         self,
         allowed_dirs: list[Path],
         clipboard_runner: CommandRunner | None = None,
+        trash_runner: CommandRunner | None = None,
     ) -> None:
         self.allowed_dirs = [p.expanduser().resolve() for p in allowed_dirs]
         self._run = clipboard_runner or default_command_runner
+        self._trash_run = trash_runner or default_command_runner
+        self._recent_trash: list[dict[str, Any]] = []
 
     def resolve_allowed(self, raw_path: str | Path) -> Path:
         """Resolve a path and guarantee it lives inside one of `allowed_dirs`."""
@@ -149,7 +152,26 @@ class ScopedFileManager:
         shutil.move(str(src_path), str(dst_path))
         return {"status": "ok", "src": str(src_path), "dst": str(dst_path)}
 
-    def delete_file(self, path: str) -> dict[str, Any]:
+    def _raw_trash_entries(self) -> tuple[list[tuple[str, Path, str]] | None, str | None]:
+        """Run `gio trash --list` and return `(entries, error)` where each entry is `(uri, resolved_orig, raw_orig)`."""
+        res = self._trash_run(["gio", "trash", "--list"], None)
+        if res.returncode != 0:
+            return None, res.stderr or "Failed to list Trash."
+        entries: list[tuple[str, Path, str]] = []
+        for raw_line in res.stdout.splitlines():
+            line = raw_line.strip()
+            if not line or "\t" not in line:
+                continue
+            uri, raw_orig = line.split("\t", 1)
+            uri = uri.strip()
+            raw_orig = raw_orig.strip()
+            if not uri or not raw_orig:
+                continue
+            orig_path = Path(raw_orig).expanduser().resolve()
+            entries.append((uri, orig_path, raw_orig))
+        return entries, None
+
+    def delete_file(self, path: str, permanent: bool = False) -> dict[str, Any]:
         target = self.resolve_allowed(path)
         if not target.exists():
             return {"status": "error", "error": f"File not found: {target}"}
@@ -158,8 +180,181 @@ class ScopedFileManager:
                 "status": "error",
                 "error": "Refusing to delete a directory; delete_file only removes single files.",
             }
-        target.unlink()
-        return {"status": "deleted", "path": str(target)}
+        if permanent:
+            target.unlink()
+            return {"status": "deleted", "permanent": True, "path": str(target)}
+
+        res = self._trash_run(["gio", "trash", str(target)], None)
+        if res.returncode != 0:
+            return {
+                "status": "error",
+                "error": res.stderr or f"Failed to move '{target}' to Trash.",
+            }
+
+        trash_uri: str | None = None
+        raw_entries, _err = self._raw_trash_entries()
+        if raw_entries:
+            for uri, orig_path, _raw_orig in reversed(raw_entries):
+                if orig_path == target:
+                    trash_uri = uri
+                    break
+
+        self._recent_trash.append(
+            {
+                "original_path": str(target),
+                "trash_uri": trash_uri,
+                "trashed_at": datetime.now(tz=timezone.utc).isoformat(),
+            }
+        )
+        if len(self._recent_trash) > 50:
+            self._recent_trash = self._recent_trash[-50:]
+
+        return {
+            "status": "trashed",
+            "permanent": False,
+            "path": str(target),
+            "trash_uri": trash_uri,
+            "restorable": True,
+        }
+
+    def list_trash(self, limit: int = 20) -> dict[str, Any]:
+        raw_entries, err = self._raw_trash_entries()
+        if raw_entries is None:
+            return {"status": "error", "error": err or "Failed to list Trash."}
+
+        cap = max(1, min(int(limit), 100))
+        items: list[dict[str, Any]] = []
+        for uri, orig_path, _raw_orig in raw_entries:
+            if not self._is_within_allowed(orig_path):
+                continue
+            items.append(
+                {
+                    "trash_uri": uri,
+                    "original_path": str(orig_path),
+                    "name": orig_path.name,
+                }
+            )
+            if len(items) >= cap:
+                break
+        return {"status": "ok", "count": len(items), "items": items}
+
+    def restore_trashed_file(self, target: str | None = None) -> dict[str, Any]:
+        cleaned = (target or "").strip() if target is not None else ""
+        raw_entries, err = self._raw_trash_entries()
+
+        matched_uri: str | None = None
+        matched_orig: Path | None = None
+
+        if not cleaned:
+            # Undo the most recent trashed file (in-memory history first, then Trash list)
+            while self._recent_trash:
+                recent = self._recent_trash[-1]
+                recent_orig = Path(str(recent["original_path"])).expanduser().resolve()
+                recent_uri = recent.get("trash_uri")
+                if not recent_uri and raw_entries:
+                    for uri, orig_path, _raw in reversed(raw_entries):
+                        if orig_path == recent_orig:
+                            recent_uri = uri
+                            break
+                if recent_uri:
+                    matched_uri = str(recent_uri)
+                    matched_orig = recent_orig
+                    break
+                self._recent_trash.pop()
+
+            if matched_uri is None and raw_entries:
+                for uri, orig_path, _raw in reversed(raw_entries):
+                    if self._is_within_allowed(orig_path):
+                        matched_uri = uri
+                        matched_orig = orig_path
+                        break
+
+            if matched_uri is None or matched_orig is None:
+                if raw_entries is None and err:
+                    return {"status": "error", "error": err}
+                return {
+                    "status": "not_found",
+                    "error": "No recently trashed files found inside allowed directories.",
+                }
+        else:
+            if raw_entries is None:
+                return {"status": "error", "error": err or "Failed to list Trash."}
+
+            needle_lower = cleaned.lower()
+            resolved_target: Path | None = None
+            if not cleaned.startswith("trash:///"):
+                try:
+                    resolved_target = Path(cleaned).expanduser().resolve()
+                except OSError:
+                    resolved_target = None
+
+            # Search priority: exact URI -> exact path -> exact filename -> substring
+            for uri, orig_path, raw_orig in reversed(raw_entries):
+                if uri == cleaned:
+                    matched_uri, matched_orig = uri, orig_path
+                    break
+            if matched_uri is None:
+                for uri, orig_path, raw_orig in reversed(raw_entries):
+                    if raw_orig == cleaned or (resolved_target is not None and orig_path == resolved_target):
+                        matched_uri, matched_orig = uri, orig_path
+                        break
+            if matched_uri is None:
+                for uri, orig_path, _raw_orig in reversed(raw_entries):
+                    if orig_path.name.lower() == needle_lower:
+                        matched_uri, matched_orig = uri, orig_path
+                        break
+            if matched_uri is None:
+                for uri, orig_path, _raw_orig in reversed(raw_entries):
+                    if needle_lower in orig_path.name.lower() or needle_lower in str(orig_path).lower():
+                        matched_uri, matched_orig = uri, orig_path
+                        break
+
+            if matched_uri is None or matched_orig is None:
+                if (
+                    resolved_target is not None
+                    and (cleaned.startswith("/") or cleaned.startswith("~"))
+                    and not self._is_within_allowed(resolved_target)
+                ):
+                    return {
+                        "status": "error",
+                        "error": (
+                            f"Access denied: '{resolved_target}' is outside allowed directories."
+                        ),
+                    }
+                return {
+                    "status": "not_found",
+                    "error": f"No trashed file matching '{cleaned}' found.",
+                }
+
+        if not self._is_within_allowed(matched_orig):
+            allowed_str = ", ".join(str(d) for d in self.allowed_dirs)
+            return {
+                "status": "error",
+                "error": (
+                    f"Access denied: restore destination '{matched_orig}' is outside "
+                    f"allowed directories ({allowed_str})."
+                ),
+            }
+
+        res = self._trash_run(["gio", "trash", "--restore", matched_uri], None)
+        if res.returncode != 0:
+            return {
+                "status": "error",
+                "error": res.stderr or f"Failed to restore '{matched_uri}'.",
+            }
+
+        self._recent_trash = [
+            entry
+            for entry in self._recent_trash
+            if entry.get("trash_uri") != matched_uri
+            and str(entry.get("original_path")) != str(matched_orig)
+        ]
+
+        return {
+            "status": "restored",
+            "trash_uri": matched_uri,
+            "original_path": str(matched_orig),
+        }
 
     def get_clipboard(self) -> dict[str, Any]:
         res = self._run(["wl-paste", "--no-newline"], None)
@@ -257,15 +452,66 @@ class LocalFilesPlugin(ToolPlugin):
             ),
             ToolDefinition(
                 name="delete_file",
-                description="Permanently delete a single local file inside allowed directories (requires confirmation).",
+                description=(
+                    "Move a single local file inside allowed directories to XDG Trash (restorable) "
+                    "by default, or permanently delete it when permanent=true (always requires confirmation)."
+                ),
                 parameters={
                     "type": "object",
-                    "properties": {"path": {"type": "string"}},
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to delete."},
+                        "permanent": {
+                            "type": "boolean",
+                            "description": "If true, permanently unlink the file instead of moving it to Trash (default false).",
+                        },
+                    },
                     "required": ["path"],
                 },
                 handler=m.delete_file,
                 risk_tier=RiskTier.CONFIRM_REQUIRED,
-                summary_builder=lambda a: f"Delete local file '{a.get('path')}'",
+                summary_builder=lambda a: (
+                    f"PERMANENTLY delete local file '{a.get('path')}' (cannot be undone)"
+                    if a.get("permanent")
+                    else f"Move local file '{a.get('path')}' to Trash"
+                ),
+            ),
+            ToolDefinition(
+                name="list_trash",
+                description=(
+                    "List recently trashed files originating from allowed local directories "
+                    "that can be restored."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "description": "Maximum number of trash items to return (default 20).",
+                        }
+                    },
+                },
+                handler=m.list_trash,
+                risk_tier=RiskTier.READ,
+            ),
+            ToolDefinition(
+                name="restore_trashed_file",
+                description=(
+                    "Restore a trashed file back to its original path inside allowed directories. "
+                    "Omit target to undo the most recently trashed file."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "description": "Optional trash:/// URI, original path, or filename substring. Omit to restore the latest trashed file.",
+                        }
+                    },
+                },
+                handler=m.restore_trashed_file,
+                risk_tier=RiskTier.SAFE_MUTATE,
             ),
             ToolDefinition(
                 name="get_clipboard",
