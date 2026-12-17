@@ -26,9 +26,11 @@ class IPCServer:
         self,
         socket_path: Path,
         command_handler: CommandHandler,
+        status_enricher: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.socket_path = socket_path
         self._command_handler = command_handler
+        self._status_enricher = status_enricher
         self._server: asyncio.AbstractServer | None = None
         self._subscribers: set[asyncio.StreamWriter] = set()
         self._latest_event = StatusEvent(state=AgentState.IDLE, detail="Standing by")
@@ -105,6 +107,14 @@ class IPCServer:
 
             if cmd == "status":
                 resp = {"ok": True, **self._latest_event.to_dict()}
+                if self._status_enricher is not None:
+                    try:
+                        extra_status = self._status_enricher()
+                        if isinstance(extra_status, dict):
+                            for k, v in extra_status.items():
+                                resp.setdefault(k, v)
+                    except Exception as exc:
+                        logger.debug("Status enricher failed: %s", exc)
             else:
                 resp = await self._command_handler(cmd, payload)
             writer.write((json.dumps(resp) + "\n").encode("utf-8"))

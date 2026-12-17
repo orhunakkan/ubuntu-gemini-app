@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import inspect
 import logging
+import time
 from typing import Any, Callable
 
 from google.genai import types
@@ -66,8 +67,18 @@ class ToolPlugin(ABC):
 class ToolRegistry:
     """Central tool registry that generates Gemini declarations and enforces SafetyGate."""
 
-    def __init__(self, safety_gate: SafetyGate | None = None) -> None:
-        self.safety_gate = safety_gate or SafetyGate()
+    def __init__(
+        self,
+        safety_gate: SafetyGate | None = None,
+        audit_logger: Any | None = None,
+    ) -> None:
+        if safety_gate is None:
+            self.safety_gate = SafetyGate(audit_logger=audit_logger)
+        else:
+            self.safety_gate = safety_gate
+            if audit_logger is not None and self.safety_gate.audit_logger is None:
+                self.safety_gate.audit_logger = audit_logger
+        self.audit_logger = audit_logger if audit_logger is not None else self.safety_gate.audit_logger
         self._tools: dict[str, ToolDefinition] = {}
         self._register_builtin_safety_tools()
 
@@ -139,11 +150,44 @@ class ToolRegistry:
             return []
         return [types.Tool(function_declarations=declarations)]
 
+    def _record_audit(
+        self,
+        *,
+        tool_name: str,
+        risk_tier: str | RiskTier,
+        args: dict[str, Any],
+        outcome: str,
+        duration_ms: int,
+        summary: str = "",
+    ) -> None:
+        if self.audit_logger is None:
+            return
+        try:
+            self.audit_logger.record(
+                tool_name=tool_name,
+                risk_tier=risk_tier,
+                args=args,
+                outcome=outcome,
+                duration_ms=duration_ms,
+                summary=summary,
+            )
+        except Exception as exc:
+            logger.warning("Failed writing tool audit entry for '%s': %s", tool_name, exc)
+
     async def dispatch(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Route a Gemini tool call through the safety gate and return a JSON-safe dict."""
+        started = time.monotonic()
         call_args = dict(args or {})
         tool = self._tools.get(name)
         if tool is None:
+            self._record_audit(
+                tool_name=name,
+                risk_tier="UNKNOWN",
+                args=call_args,
+                outcome="error",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"Unknown tool: {name}",
+            )
             return {"status": "error", "error": f"Unknown tool: {name}"}
 
         risk = tool.resolve_risk(call_args)
@@ -154,6 +198,14 @@ class ToolRegistry:
                 args=call_args,
                 summary=summary,
                 execute_fn=tool.handler,
+            )
+            self._record_audit(
+                tool_name=name,
+                risk_tier=risk,
+                args=call_args,
+                outcome="confirmation_required",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=pending.summary,
             )
             return {
                 "status": "confirmation_required",
@@ -171,9 +223,40 @@ class ToolRegistry:
             result = tool.handler(**call_args)
             if inspect.isawaitable(result):
                 result = await result
-            if isinstance(result, dict):
-                return result
-            return {"status": "ok", "result": result}
+            payload = result if isinstance(result, dict) else {"status": "ok", "result": result}
+            duration_ms = int((time.monotonic() - started) * 1000)
+
+            # SafetyGate already records 'confirmed' / 'cancelled' under the target tool name
+            already_audited_by_gate = (
+                name in ("confirm_pending_action", "cancel_pending_action")
+                and self.safety_gate.audit_logger is not None
+                and payload.get("status") in ("executed", "cancelled")
+            )
+            if not already_audited_by_gate:
+                outcome = "error" if payload.get("status") == "error" else "ok"
+                summary_text = str(
+                    payload.get("summary")
+                    or payload.get("error")
+                    or payload.get("message")
+                    or f"{name}: {payload.get('status', outcome)}"
+                )
+                self._record_audit(
+                    tool_name=name,
+                    risk_tier=risk,
+                    args=call_args,
+                    outcome=outcome,
+                    duration_ms=duration_ms,
+                    summary=summary_text,
+                )
+            return payload
         except Exception as exc:
             logger.exception("Tool '%s' failed", name)
+            self._record_audit(
+                tool_name=name,
+                risk_tier=risk,
+                args=call_args,
+                outcome="error",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=str(exc),
+            )
             return {"status": "error", "tool": name, "error": str(exc)}

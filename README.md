@@ -5,7 +5,9 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 ## Highlights
 
 - **Direct Real-Time Voice (`gemini-4-live` over `v1beta`):** Streams 16 kHz PCM audio in and 24 kHz PCM audio out over a single WebSocket—no slow STT → LLM → TTS waterfall.
-- **Zero-Cost Idle Standby:** Runs an offline **openWakeWord** ONNX model (`hey_jarvis` by default) locally; the Gemini Live WebSocket opens only when triggered and auto-sleeps after inactivity or *"goodbye"*.
+- **Zero-Cost Idle Standby & Push-to-Talk (PTT):** Runs an offline **openWakeWord** ONNX model (`hey_jarvis` by default) locally, or switch to `ACTIVATION_MODE=push_to_talk` for zero wake-word CPU overhead. Supports Gemini Live manual VAD (`activity_start` / `activity_end`) via both GNOME-friendly toggle (`ubuntu-gemini-app ptt toggle`, e.g. `Super+Shift+Space`) and true hold-to-talk (`ptt press` / `ptt release` and the GTK4 pill `PTT` button).
+- **GTK4 + Libadwaita Preferences Window & Runtime Switching:** Open **Preferences…** from the Top Bar menu (or run `ubuntu-gemini-app preferences`) to configure voice, thinking level, activation mode, echo protection, confirmation TTL, allowed directories, and inspect MCP servers, usage, and recent tool audit entries—persisted safely to `~/.config/ubuntu-gemini-app/preferences.toml` (`0600`) without ever rewriting `.env`. You can also switch voice, thinking level, or echo protection mid-conversation by voice (`set_voice`, `set_thinking_level`, `set_echo_protection`).
+- **Structured Tool Audit Log & Live API Usage Meter:** Automatically logs every tool call with timing, risk tier, outcome, and recursive secret redaction to `~/.local/share/ubuntu-gemini-app/audit.db` (`0600`), and records per-session duration and Gemini Live `usage_metadata` token counts to `~/.local/share/ubuntu-gemini-app/usage.db` (`0600`)—visible in the Top Bar menu, Preferences window, and `ubuntu-gemini-app audit` / `usage` CLI commands.
 - **Speaker Echo Protection & Smart PipeWire Audio:** Pairs PipeWire WebRTC acoustic echo cancellation (`libpipewire-module-echo-cancel`) with a playback-aware RMS barge-in gate, automatically detects wired/Bluetooth headphones (`AUTO_DETECT_HEADPHONES=true`) to unlock zero-gate full-duplex mode, and automatically ducks (`AUTO_DUCK_MEDIA=duck`, `DUCK_VOLUME_PERCENT=20`) or pauses (`AUTO_DUCK_MEDIA=pause`) background music while you talk—restoring exact volumes on exit.
 - **Screen & Browser-Tab Vision:** Captures full Ubuntu Wayland desktop screenshots (via XDG Desktop Portal with `gnome-screenshot`/`grim` fallbacks) or the active Chrome / `web-to-app` tab via the Chrome Extension Bridge (`capture_screen`, `capture_browser_tab`), plus optional 1 FPS live screen sharing (`toggle_screen_share` or the Top Bar **Share Screen** menu item).
 - **Built-In Google Search Grounding:** Answers live weather, news, sports, docs, and web queries natively inside `gemini-4-live` (`ENABLE_GOOGLE_SEARCH=true`) without opening Chrome.
@@ -13,11 +15,11 @@ A local, hands-free voice agent for **Ubuntu (GNOME / Wayland)** powered by the 
 - **Persistent Transcript History & "Continue Last Chat":** Records conversation turns and tool activity locally in a `0600`-permission SQLite database (`~/.local/share/ubuntu-gemini-app/history.db`, retaining up to `HISTORY_MAX_SESSIONS=100` sessions). Resume your previous conversation seamlessly via `ubuntu-gemini-app continue`, the Top Bar menu, or the Companion Window—or ask Gemini *"What did we just talk about?"* (`get_recent_transcript`).
 - **GTK4 + Libadwaita Companion Activity Window & Visual SafetyGate:** Open **Open Activity & Captions** from the Ubuntu Top Bar (or automatically when `AUTO_SHOW_CONFIRM_CARD=true` and a confirmation is pending) to view live captions, click one-click **Open** / **Copy** chips for URLs, code snippets, and file paths, browse recent history, and click **Approve** or **Cancel** directly on pending `SafetyGate` actions (synced immediately back to the active Live session).
 - **Voice Dictation ("Polish & Paste"):** Powered by `gemini-transcribe-live-1` in `SMART` mode for crisp, filler-free dictation into any Ubuntu app via `ubuntu-gemini-app dictate` (or `Super+Shift+D`), copying to Wayland clipboard (`wl-copy`) with a desktop notification—or optionally typing via `ydotool`/`wtype` (`DICTATION_DELIVERY=type`) with automatic clipboard fallback.
-- **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), dropdown controls (`Talk Now`, `Continue Last Chat`, `Dictate Text`, `Open Activity & Captions`, `Mute`, `Share Screen` / `Stop Screen Share`, `Stop`, `Restart`, plus quick **✓ Approve** / **✕ Cancel** items whenever a confirmation is active), and an optional floating GTK4 pill (`UI_MODE=pill`).
+- **Ubuntu Top Bar Indicator & Unix IPC:** Lives cleanly in GNOME's Top Bar (`StatusNotifierItem` / `DBusMenu`, zero Dock/taskbar icon) with live state-colored sparkle icons (`Idle`, `Listening`, `Thinking`, `Speaking`, `Confirming`, `Muted`), a live daily usage summary line (`Usage today: X.X min · X.Xk tok`), dropdown controls (`Talk Now`, `Continue Last Chat`, `Dictate Text`, `Open Activity & Captions`, `Mute`, `Share Screen` / `Stop Screen Share`, `Stop`, `Preferences…`, `Restart`, plus quick **✓ Approve** / **✕ Cancel** items whenever a confirmation is active), and an optional floating GTK4 pill (`UI_MODE=pill`) with click-to-talk and hold-to-talk `PTT` buttons.
 - **Configurable Voice Routines (Macros):** Define multi-step voice macros in `~/.config/ubuntu-gemini-app/config.toml` under `[routines.<slug>]` (coexisting cleanly with `[mcp_servers.*]`), or use the 3 built-in defaults (`focus_mode`, `morning_briefing`, `end_of_day`). `run_routine` aggregates `SafetyGate` risk across every step—staging a single combined confirmation token whenever any step is `CONFIRM_REQUIRED`—and skips unavailable/unconfigured tools gracefully.
 - **Proactive Spoken Reminders, Timers & Meeting Heads-Up:** Persistent reminders (`~/.local/share/ubuntu-gemini-app/reminders.json`, `0600` permissions) survive daemon restarts, finished timers speak aloud, and an optional Google Calendar watcher announces meetings starting within `CALENDAR_ALERT_LEAD_MINUTES` (default `5` min) once per event—at zero idle WebSocket cost, routing into an active Live session when talking and respecting Mute and GNOME Do Not Disturb (`PROACTIVE_RESPECT_DND=true`).
-- **90 Built-In Tools Across 7 Layers:**
-  - **Voice Routines & Persistent Reminders:** Declarative multi-step macros (`list_routines`, `run_routine`, `create_routine`, `delete_routine`) and restart-safe spoken reminders (`set_reminder`, `list_reminders`, `cancel_reminder`).
+- **94 Built-In Tools Across 7 Layers:**
+  - **Runtime Preferences, Voice Routines & Persistent Reminders:** Runtime voice/thinking/echo controls (`get_agent_settings`, `set_voice`, `set_thinking_level`, `set_echo_protection`), declarative multi-step macros (`list_routines`, `run_routine`, `create_routine`, `delete_routine`), and restart-safe spoken reminders (`set_reminder`, `list_reminders`, `cancel_reminder`).
   - **Screen & Tab Vision:** On-demand desktop/tab visual inspection (`capture_screen`, `capture_browser_tab`) and periodic live screen sharing (`toggle_screen_share`).
   - **Personal Memory & Transcript History:** Local SQLite cross-session memory (`remember_fact`, `recall_memories`, `forget_memory`) and recent conversation transcript lookup (`get_recent_transcript`).
   - **App Launcher & Window / Workspace Control:** Indexes native `.desktop` apps and `web-to-app` web apps with fuzzy matching (`open_app`, `list_running_apps`, `close_app`, `close_all_apps`), plus multi-backend GNOME Wayland (`window-calls` D-Bus) / X11 (`wmctrl`) window & workspace controls (`get_workspace_info`, `list_windows`, `focus_window`, `minimize_window`, `switch_workspace`, `move_window_to_workspace`).
@@ -126,8 +128,11 @@ uv run ubuntu-gemini-app setup-hotkey
 ```
 In *Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts*, add:
 - **Talk / Interrupt (`Super+G` or `Super+Space`):** `uv run --project <repo> ubuntu-gemini-app trigger`
+- **Push-to-Talk Toggle (`Super+Shift+Space`):** `uv run --project <repo> ubuntu-gemini-app ptt toggle`
 - **Voice Dictation — Polish & Paste (`Super+Shift+D`):** `uv run --project <repo> ubuntu-gemini-app dictate`
 - **Continue Last Chat (optional):** `uv run --project <repo> ubuntu-gemini-app continue`
+
+> **Push-to-Talk modes:** GNOME Custom Shortcuts fire on key-press only, so bind `ubuntu-gemini-app ptt toggle` (first press starts recording via Gemini Live `activity_start`, second press sends `activity_end` and lets Gemini answer). For true hold-to-talk, use the `PTT` button on the GTK4 pill (`UI_MODE=pill`) or bind key-down / key-up in `keyd` / `xremap` to `ubuntu-gemini-app ptt press` and `ubuntu-gemini-app ptt release`. Set `ACTIVATION_MODE=push_to_talk` in Preferences (or `.env`) to disable local wake-word scanning completely.
 
 ### Google Workspace (Gmail, Calendar, Drive, Docs, Tasks)
 1. In [Google Cloud Console](https://console.cloud.google.com/), enable the **Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, and **Google Tasks** APIs.
@@ -185,6 +190,10 @@ Three built-in routines are always available (and can be overridden by defining 
 | :--- | :--- |
 | `uv run ubuntu-gemini-app run` | Start daemon (wake word + IPC + GTK4 floating pill). Flags: `--no-wake-word`, `--no-ui` |
 | `uv run ubuntu-gemini-app trigger` | Wake the running daemon immediately (for GNOME hotkeys) |
+| `uv run ubuntu-gemini-app ptt {press,release,toggle}` | Push-to-Talk manual speech control (`activity_start` / `activity_end`) |
+| `uv run ubuntu-gemini-app preferences` | Launch the GTK4 + Libadwaita Preferences Window |
+| `uv run ubuntu-gemini-app audit [--limit 50] [--tool <name>] [--tier <tier>] [--json]` | Inspect the redacted structured tool invocation audit log |
+| `uv run ubuntu-gemini-app usage [--days 30] [--json]` | Show Gemini Live API session minutes and token usage summary |
 | `uv run ubuntu-gemini-app continue [--session <id>]` | Wake the daemon and inject recent turns from the last (or chosen) conversation |
 | `uv run ubuntu-gemini-app dictate` | Toggle Voice Dictation ("Polish & Paste") on the daemon, or run standalone one-shot dictation |
 | `uv run ubuntu-gemini-app history [--limit 10] [--session <id>] [--clear]` | List recent transcripts, inspect a session's turns, or clear saved history |
@@ -208,6 +217,16 @@ Three built-in routines are always available (and can be overridden by defining 
 | `uv run ubuntu-gemini-app reminders list` | List all pending persistent reminders |
 | `uv run ubuntu-gemini-app reminders add <message> --in-minutes <N>` | Schedule a persistent reminder (`--at-iso` also supported) |
 | `uv run ubuntu-gemini-app reminders cancel [id]` | Cancel a pending reminder by ID (or latest if omitted) |
+
+## Preferences, Runtime Switching, Tool Audit Log & Usage Meter
+
+- **GTK4 + Libadwaita Preferences Window:** Open **Preferences…** from the Ubuntu Top Bar menu or run `uv run ubuntu-gemini-app preferences`. Changes are validated and atomically written to `~/.config/ubuntu-gemini-app/preferences.toml` (`0600` permissions) with strict precedence `defaults < .env < preferences.toml < process env vars`—`.env` and `GEMINI_API_KEY` are never touched.
+  - **Voice & Model:** Switch model, choose from 24 curated Gemini 4 Live preset voices (or type any custom voice from the 2,000+ catalog), pick thinking level (`minimal` / `low` / `medium` / `high`), and tune inactivity timeout.
+  - **Audio & Activation:** Pick `hybrid`, `wake_word`, or `push_to_talk` mode, tune wake-word model/sensitivity, switch echo protection (`auto` / `half_duplex` / `off`), and adjust barge-in RMS threshold.
+  - **Safety & Files:** Adjust `SafetyGate` confirmation TTL, manage `ALLOWED_DIRS`, and select browser backend.
+  - **MCP & Usage:** Inspect configured MCP servers (with an **Open config.toml** button), view live Today / 30-Day Live API usage, and browse recent redacted tool audit entries.
+- **Runtime Voice Commands:** Say *"Switch to Puck voice"*, *"Set thinking level to medium"*, or *"Turn off echo protection"*. Echo protection takes effect immediately inside the active audio loop; voice and thinking switches persist immediately and can cleanly reconnect after the current turn completes while preserving session context via session resumption.
+- **Tool Audit Log & Usage Meter:** Inspect redacted tool calls anytime with `ubuntu-gemini-app audit --limit 50 --tier CONFIRM_REQUIRED` (or `--json`), and view Today / 30-day session minutes and prompt/cached/response/thought token counts with `ubuntu-gemini-app usage --days 30` (or `--json`).
 
 ## Companion Window, Visual Confirmation & Voice Dictation
 
@@ -245,7 +264,11 @@ See [`.env.example`](.env.example) for the complete list:
 - `DICTATION_DELIVERY` — `clipboard` (`wl-copy` + desktop notification, default on GNOME Wayland) or `type` (`ydotool` / `wtype` with clipboard fallback).
 - `DICTATION_CUSTOM_VOCABULARY` — Optional comma-separated vocabulary terms (up to 1,000) for dictation.
 - `DICTATION_SILENCE_TIMEOUT_SECONDS` — Auto-finalize dictation after silence following speech (default `6.0` s).
+- `ACTIVATION_MODE` — `hybrid` (wake word + PTT shortcuts, default), `wake_word`, or `push_to_talk` (disables local wake-word scanning completely).
 - `WAKE_WORD_MODEL` — Default `hey_jarvis` (or path to a custom `.onnx` model).
+- `PREFERENCES_PATH` — Path to non-secret runtime user preferences TOML (default `~/.config/ubuntu-gemini-app/preferences.toml`, `0600` permissions).
+- `AUDIT_DB_PATH` — Local SQLite database path for redacted tool audit logs (default `~/.local/share/ubuntu-gemini-app/audit.db`, `0600` permissions).
+- `USAGE_DB_PATH` — Local SQLite database path for Live API session duration and token usage (default `~/.local/share/ubuntu-gemini-app/usage.db`, `0600` permissions).
 - `ECHO_PROTECTION` — `auto` (PipeWire AEC + RMS barge-in gate for speakers), `half_duplex` (strict mic mute while speaking), or `off` (full-duplex for headphones).
 - `AUTO_DETECT_HEADPHONES` — Automatically use full-duplex (`off`) when headphones/Bluetooth headsets are active and `ECHO_PROTECTION=auto` (default `true`).
 - `AUTO_DUCK_MEDIA` — `duck` (lower non-agent PipeWire streams, default), `pause` (pause active MPRIS players), or `off`.
@@ -271,5 +294,5 @@ uv run pytest -v
 - Never commit `.env` or OAuth JSON/token files (all are excluded in [`.gitignore`](.gitignore)).
 - Local file tools strictly resolve symlinks and reject any path outside `ALLOWED_DIRS`.
 - The Chrome Extension Bridge communicates strictly via Chrome Native Messaging (authenticated by extension ID) and a user-only `0600` Unix domain socket in `$XDG_RUNTIME_DIR` — no TCP port is opened, password input values are never read, and high-impact clicks/submissions/JS evaluations require spoken confirmation.
-- Local personal memory (`memory.db`) and conversation transcripts (`history.db`) are stored solely on disk in `~/.local/share/ubuntu-gemini-app/` (`0700` directory, `0600` files) and can be inspected or cleared anytime via `ubuntu-gemini-app memory` and `ubuntu-gemini-app history`.
+- Local personal memory (`memory.db`), conversation transcripts (`history.db`), redacted tool audit logs (`audit.db`), session usage metrics (`usage.db`), and non-secret preferences (`preferences.toml`) are stored solely on disk with strict `0700` directory and `0600` file permissions. Sensitive argument keys (`password`, `passwd`, `secret`, `token`, `api_key`, `authorization`, `cookie`, `credential`) are automatically redacted before writing to `audit.db`, and `GEMINI_API_KEY` is never accepted or stored by `preferences.toml` or IPC `update_settings`.
 - Google OAuth refresh tokens are stored in GNOME Keyring (Secret Service) with a `0600` fallback file.

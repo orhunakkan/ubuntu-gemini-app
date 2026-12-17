@@ -24,6 +24,12 @@ from ubuntu_gemini_app.audio.io_stream import (
 from ubuntu_gemini_app.audio.routing import AudioEnvironmentController
 from ubuntu_gemini_app.audio.wake_word import WakeWordDetector
 from ubuntu_gemini_app.config import Settings, load_settings
+from ubuntu_gemini_app.config_store import (
+    CURATED_VOICES,
+    RESTART_REQUIRED_KEYS,
+    get_sanitized_settings,
+    save_preferences,
+)
 from ubuntu_gemini_app.history import HistoryPlugin, TranscriptStore
 from ubuntu_gemini_app.live.dictation import DictationSession
 from ubuntu_gemini_app.live.session import GeminiLiveSession
@@ -33,6 +39,7 @@ from ubuntu_gemini_app.proactive import (
     RemindersPlugin,
     ReminderStore,
 )
+from ubuntu_gemini_app.safety.audit import AuditLogger
 from ubuntu_gemini_app.safety.gate import SafetyGate
 from ubuntu_gemini_app.state import AgentState, StatusEvent
 from ubuntu_gemini_app.tools.chrome_bridge import (
@@ -45,6 +52,7 @@ from ubuntu_gemini_app.tools.chrome_bridge import (
     get_extension_id_from_manifest,
     install_native_messaging_manifests,
 )
+from ubuntu_gemini_app.tools.preferences import PreferencesPlugin
 from ubuntu_gemini_app.tools.registry import ToolRegistry
 from ubuntu_gemini_app.tools.routines import RoutineManager, RoutinesPlugin
 from ubuntu_gemini_app.tools.vision import (
@@ -53,6 +61,7 @@ from ubuntu_gemini_app.tools.vision import (
     VisionPlugin,
 )
 from ubuntu_gemini_app.ui.indicator import IPCServer, StatusIndicator, send_ipc_command
+from ubuntu_gemini_app.usage import UsageTracker, format_token_count, format_usage_today_label
 
 logger = logging.getLogger(__name__)
 
@@ -92,13 +101,18 @@ def build_default_registry(
     on_timer_done: Callable[[str], Any] | None = None,
     reminder_store: ReminderStore | None = None,
     routine_manager: RoutineManager | None = None,
+    audit_logger: AuditLogger | None = None,
+    file_manager: Any | None = None,
+    on_settings_updated: Callable[[dict[str, Any], bool], dict[str, Any] | None] | None = None,
+    get_active_session: Callable[[], Any | None] | None = None,
 ) -> ToolRegistry:
     """Create the ToolRegistry with SafetyGate and all available tool plugins."""
     gate = SafetyGate(
         ttl_seconds=settings.confirmation_ttl_seconds,
         on_pending_changed=on_pending_changed,
+        audit_logger=audit_logger,
     )
-    registry = ToolRegistry(safety_gate=gate)
+    registry = ToolRegistry(safety_gate=gate, audit_logger=audit_logger)
 
     # Persistent personal memory plugin
     store = memory_store or MemoryStore(settings.memory_db_path)
@@ -152,7 +166,9 @@ def build_default_registry(
     try:
         from ubuntu_gemini_app.tools.files import LocalFilesPlugin
 
-        registry.register_plugin(LocalFilesPlugin(allowed_dirs=settings.allowed_dir_paths))
+        registry.register_plugin(
+            LocalFilesPlugin(allowed_dirs=settings.allowed_dir_paths, manager=file_manager)
+        )
     except ImportError:
         pass
 
@@ -179,6 +195,15 @@ def build_default_registry(
     except ImportError:
         pass
 
+    # Runtime preferences & voice/thinking/echo switching plugin
+    registry.register_plugin(
+        PreferencesPlugin(
+            settings,
+            on_settings_updated=on_settings_updated,
+            get_active_session=get_active_session,
+        )
+    )
+
     # Persistent spoken reminders plugin
     rem_store = reminder_store or ReminderStore(settings.reminders_path)
     registry.register_plugin(RemindersPlugin(rem_store))
@@ -200,7 +225,14 @@ class VoiceAgentDaemon:
         self._active_session: GeminiLiveSession | None = None
         self._active_dictation: DictationSession | None = None
         self._audio: AudioIOStream | None = None
-        self._ipc = IPCServer(settings.ipc_socket_path, self._handle_ipc_command)
+        self._wake_detector: WakeWordDetector | None = None
+        self._audit_logger = AuditLogger(settings.audit_db_path)
+        self._usage_tracker = UsageTracker(settings.usage_db_path)
+        self._ipc = IPCServer(
+            settings.ipc_socket_path,
+            self._handle_ipc_command,
+            status_enricher=self._status_extra,
+        )
         self._indicator = StatusIndicator(
             settings.ipc_socket_path,
             enabled=settings.enable_ui,
@@ -222,8 +254,18 @@ class VoiceAgentDaemon:
         self._pending_continue_mode = False
         self._pending_continue_session_id: str | None = None
         self._pending_dictation = False
+        self._pending_ptt_mode = False
+        self._pending_ptt_holding = False
         self._companion_proc: asyncio.subprocess.Process | None = None
+        self._preferences_proc: asyncio.subprocess.Process | None = None
         self._last_companion_launch_at: float = 0.0
+        self._file_manager: Any | None = None
+        try:
+            from ubuntu_gemini_app.tools.files import ScopedFileManager
+
+            self._file_manager = ScopedFileManager(allowed_dirs=settings.allowed_dir_paths)
+        except ImportError:
+            self._file_manager = None
         self._reminder_store = ReminderStore(settings.reminders_path)
         self._proactive = ProactiveAnnouncementManager(
             settings,
@@ -243,9 +285,103 @@ class VoiceAgentDaemon:
                 "Timer Complete", f"Your timer {label} is done."
             ),
             reminder_store=self._reminder_store,
+            audit_logger=self._audit_logger,
+            file_manager=self._file_manager,
+            on_settings_updated=self._apply_preference_updates,
+            get_active_session=lambda: self._active_session,
         )
         self._routine_manager = RoutineManager(settings.mcp_config_path, self._registry)
         self._mcp_bridge = None
+
+    def _status_extra(self) -> dict[str, Any]:
+        summary = self._usage_tracker.get_summary(days=1, recent_limit=1)
+        return {
+            "usage_today": summary.get("today", {}),
+            "activation_mode": self.settings.activation_mode,
+            "ptt_holding": bool(
+                (self._active_session is not None and self._active_session.is_ptt_holding)
+                or self._pending_ptt_holding
+            ),
+        }
+
+    def _mcp_servers_summary(self) -> list[dict[str, Any]]:
+        try:
+            from ubuntu_gemini_app.tools.native.mcp_bridge import load_mcp_server_configs
+
+            configs = load_mcp_server_configs(self.settings.mcp_config_path)
+            return [
+                {
+                    "name": cfg.name,
+                    "command": cfg.command,
+                    "args": list(cfg.args),
+                    "risk_tier": cfg.default_risk_tier.value,
+                }
+                for cfg in configs
+            ]
+        except Exception as exc:
+            logger.warning("Failed reading MCP server configs: %s", exc)
+            return []
+
+    def _apply_preference_updates(
+        self, updates: dict[str, Any], apply_now: bool = False
+    ) -> dict[str, Any]:
+        """Validate, persist to preferences.toml, and live-apply preference updates."""
+        prev_restart_vals = {
+            k: getattr(self.settings, k) for k in RESTART_REQUIRED_KEYS
+        }
+        saved = save_preferences(self.settings.preferences_path, updates)
+
+        for key in updates:
+            if key in saved:
+                setattr(self.settings, key, saved[key])
+
+        # Live-apply to active daemon components
+        self._registry.safety_gate.ttl_seconds = self.settings.confirmation_ttl_seconds
+        if self._file_manager is not None and "allowed_dirs" in updates:
+            self._file_manager.allowed_dirs = list(self.settings.allowed_dir_paths)
+        if self._wake_detector is not None and "wake_word_threshold" in updates:
+            self._wake_detector.threshold = self.settings.wake_word_threshold
+        if self._active_session is not None:
+            if "echo_protection" in updates:
+                self._active_session.set_echo_protection(self.settings.echo_protection)
+            if apply_now and (
+                "gemini_live_voice" in updates or "gemini_thinking_level" in updates
+            ):
+                self._active_session.request_reconnect(after_turn=True)
+
+        restart_required = sorted(
+            k
+            for k in RESTART_REQUIRED_KEYS
+            if k in updates and prev_restart_vals.get(k) != getattr(self.settings, k)
+        )
+        return {
+            "ok": True,
+            "settings": get_sanitized_settings(self.settings),
+            "restart_required": restart_required,
+        }
+
+    async def _launch_preferences_window(self) -> dict[str, Any]:
+        """Launch or focus the standalone GTK4 + Libadwaita Preferences Window subprocess."""
+        if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+            return {"ok": False, "error": "No Wayland/X11 display available."}
+        system_python = shutil.which("python3", path="/usr/bin")
+        if not system_python:
+            return {"ok": False, "error": "System /usr/bin/python3 not found."}
+        script = Path(__file__).resolve().parent / "ui" / "preferences_window.py"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                system_python,
+                str(script),
+                str(self.settings.ipc_socket_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            if self._preferences_proc is None or self._preferences_proc.returncode is not None:
+                self._preferences_proc = proc
+            return {"ok": True, "action": "opened_preferences", "pid": proc.pid}
+        except Exception as exc:
+            logger.warning("Failed launching preferences window: %s", exc)
+            return {"ok": False, "error": str(exc)}
 
     async def _send_live_frame(self, jpeg_bytes: bytes) -> bool:
         if self._active_session is None:
@@ -311,8 +447,80 @@ class VoiceAgentDaemon:
             if self._active_session is not None:
                 await self._active_session.interrupt_speaking()
                 return {"ok": True, "action": "interrupted"}
+            self._pending_ptt_mode = False
+            self._pending_ptt_holding = False
             self._wake_event.set()
             return {"ok": True, "action": "triggered"}
+        if cmd == "ptt_press":
+            if self._active_dictation is not None:
+                self._active_dictation.stop()
+            if self._active_session is not None:
+                if self._active_session.manual_vad:
+                    await self._active_session.ptt_press()
+                    return {"ok": True, "action": "ptt_recording", "holding": True}
+                await self._active_session.interrupt_speaking()
+                return {"ok": True, "action": "interrupted", "holding": False}
+            self._pending_ptt_mode = True
+            self._pending_ptt_holding = True
+            self._wake_event.set()
+            return {"ok": True, "action": "ptt_starting", "holding": True}
+        if cmd == "ptt_release":
+            if self._active_session is not None and self._active_session.manual_vad:
+                released = await self._active_session.ptt_release()
+                return {
+                    "ok": True,
+                    "action": "ptt_released" if released else "ptt_idle",
+                    "holding": False,
+                }
+            if self._pending_ptt_holding:
+                self._pending_ptt_holding = False
+                return {"ok": True, "action": "ptt_released", "holding": False}
+            return {"ok": True, "action": "idle", "holding": False}
+        if cmd == "ptt_toggle":
+            currently_holding = (
+                self._active_session is not None
+                and self._active_session.manual_vad
+                and self._active_session.is_ptt_holding
+            ) or self._pending_ptt_holding
+            if currently_holding:
+                return await self._handle_ipc_command("ptt_release", payload)
+            return await self._handle_ipc_command("ptt_press", payload)
+        if cmd == "get_settings":
+            return {
+                "ok": True,
+                "settings": get_sanitized_settings(self.settings),
+                "curated_voices": list(CURATED_VOICES),
+                "mcp_servers": self._mcp_servers_summary(),
+                "mcp_config_path": str(self.settings.mcp_config_path),
+                "preferences_path": str(self.settings.preferences_path),
+            }
+        if cmd == "update_settings":
+            updates = payload.get("updates")
+            if not isinstance(updates, dict):
+                return {"ok": False, "error": "'updates' must be a JSON object."}
+            apply_now = bool(payload.get("apply_now", False))
+            try:
+                return self._apply_preference_updates(updates, apply_now=apply_now)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if cmd == "open_preferences":
+            return await self._launch_preferences_window()
+        if cmd == "get_audit_log":
+            limit = max(1, min(500, int(payload.get("limit") or 50)))
+            tool_name = payload.get("tool_name")
+            risk_tier = payload.get("risk_tier")
+            outcome = payload.get("outcome")
+            entries = self._audit_logger.query(
+                limit=limit,
+                tool_name=str(tool_name) if tool_name else None,
+                risk_tier=str(risk_tier) if risk_tier else None,
+                outcome=str(outcome) if outcome else None,
+            )
+            return {"ok": True, "count": len(entries), "entries": entries}
+        if cmd == "get_usage":
+            days = max(1, min(365, int(payload.get("days") or 30)))
+            summary = self._usage_tracker.get_summary(days=days)
+            return {"ok": True, **summary}
         if cmd == "trigger_continue":
             raw_sid = payload.get("session_id")
             sid = str(raw_sid).strip() if raw_sid else None
@@ -568,23 +776,28 @@ class VoiceAgentDaemon:
         )
         await self._audio.start()
 
+        wake_enabled = enable_wake_word and self.settings.activation_mode != "push_to_talk"
         detector: WakeWordDetector | None = None
-        if enable_wake_word:
+        if wake_enabled:
             detector = WakeWordDetector(
                 self.settings.wake_word_model,
                 threshold=self.settings.wake_word_threshold,
                 cooldown_seconds=self.settings.wake_word_cooldown_seconds,
             )
             detector.load()
+        self._wake_detector = detector
+
+        if self.settings.activation_mode == "push_to_talk":
+            idle_detail = "Push-to-Talk mode — press PTT shortcut"
+        elif wake_enabled:
+            idle_detail = f"Say '{self.settings.wake_word_model}' or press hotkey"
+        else:
+            idle_detail = "Waiting for hotkey trigger"
 
         self._on_status(
             StatusEvent(
                 state=AgentState.IDLE,
-                detail=(
-                    f"Say '{self.settings.wake_word_model}' or press hotkey"
-                    if enable_wake_word
-                    else "Waiting for hotkey trigger"
-                ),
+                detail=idle_detail,
             )
         )
 
@@ -639,6 +852,10 @@ class VoiceAgentDaemon:
                 continue_sid = self._pending_continue_session_id
                 self._pending_continue_mode = False
                 self._pending_continue_session_id = None
+                ptt_mode = self._pending_ptt_mode
+                ptt_holding = self._pending_ptt_holding
+                self._pending_ptt_mode = False
+                self._pending_ptt_holding = False
 
                 prior_turns: list[dict[str, Any]] | None = None
                 if continue_mode:
@@ -681,6 +898,9 @@ class VoiceAgentDaemon:
                     routine_manager=self._routine_manager,
                     prior_turns=prior_turns,
                     echo_protection_override=effective_echo,
+                    manual_vad=ptt_mode,
+                    ptt_holding=ptt_holding,
+                    usage_tracker=self._usage_tracker,
                 )
                 self._active_session = session
                 try:
@@ -713,7 +933,11 @@ class VoiceAgentDaemon:
 
     async def _wait_for_wake(self, detector: WakeWordDetector | None) -> None:
         """Listen locally at zero API cost until wake word or IPC trigger fires."""
-        if detector is None or self._audio is None:
+        if (
+            detector is None
+            or self._audio is None
+            or self.settings.activation_mode == "push_to_talk"
+        ):
             await self._wake_event.wait()
             return
 
@@ -777,9 +1001,16 @@ def _cmd_check(settings: Settings) -> int:
         f"[INFO] Media auto-ducking: mode={settings.auto_duck_media}, "
         f"duck_volume={settings.duck_volume_percent}%"
     )
-    print(f"[INFO] Live model: {settings.gemini_live_model} (voice={settings.gemini_live_voice})")
+    print(
+        f"[INFO] Live model: {settings.gemini_live_model} "
+        f"(voice={settings.gemini_live_voice}, thinking={settings.gemini_thinking_level})"
+    )
     print(f"[INFO] Google Search grounding: {'enabled' if settings.enable_google_search else 'disabled'}")
-    print(f"[INFO] Wake word: {settings.wake_word_model} (threshold={settings.wake_word_threshold})")
+    print(
+        f"[INFO] Activation mode: {settings.activation_mode} "
+        f"(wake_word={settings.wake_word_model}, threshold={settings.wake_word_threshold})"
+    )
+    print(f"[INFO] Preferences file: {settings.preferences_path}")
     print(f"[INFO] IPC socket: {settings.ipc_socket_path}")
     print(f"[INFO] Chrome bridge socket: {settings.chrome_bridge_socket_path} (backend={settings.browser_backend})")
     manifests = find_installed_manifests()
@@ -811,6 +1042,16 @@ def _cmd_check(settings: Settings) -> int:
     print(
         f"[OK] Transcript history: {hist_store.count_sessions()} session(s) "
         f"(max={settings.history_max_sessions}) at {settings.history_db_path}"
+    )
+    audit_logger = AuditLogger(settings.audit_db_path)
+    audit_count = len(audit_logger.query(limit=500))
+    print(f"[OK] Tool audit log: {audit_count} recent entry(ies) at {settings.audit_db_path}")
+    usage_tracker = UsageTracker(settings.usage_db_path)
+    usage_summary = usage_tracker.get_summary(days=30, recent_limit=1)
+    print(
+        f"[OK] Usage meter: {format_usage_today_label(usage_summary['today'])} "
+        f"(30d: {usage_summary['period']['minutes']:.1f} min · "
+        f"{format_token_count(usage_summary['period']['total_tokens'])} tok) at {settings.usage_db_path}"
     )
     print(
         f"[INFO] Voice dictation: model={settings.dictation_model}, mode={settings.dictation_mode}, "
@@ -949,9 +1190,11 @@ def _cmd_setup_hotkey() -> int:
     print("  1. Open Settings -> Keyboard -> View and Customize Shortcuts -> Custom Shortcuts")
     print("  2. Voice Assistant (e.g. Super+G or Super+Space):")
     print(f"     uv run --project {project_dir} ubuntu-gemini-app trigger")
-    print("  3. Voice Dictation / Polish & Paste (e.g. Super+Shift+D):")
+    print("  3. Push-to-Talk Toggle (e.g. Super+Shift+Space):")
+    print(f"     uv run --project {project_dir} ubuntu-gemini-app ptt toggle")
+    print("  4. Voice Dictation / Polish & Paste (e.g. Super+Shift+D):")
     print(f"     uv run --project {project_dir} ubuntu-gemini-app dictate")
-    print("  4. Continue Last Chat (optional):")
+    print("  5. Continue Last Chat (optional):")
     print(f"     uv run --project {project_dir} ubuntu-gemini-app continue")
     return 0
 
@@ -1134,6 +1377,98 @@ def _cmd_reminders(settings: Settings, args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_ptt(settings: Settings, action: str) -> int:
+    ipc_cmd = f"ptt_{action}"
+    try:
+        resp = send_ipc_command(settings.ipc_socket_path, ipc_cmd)
+        print(json.dumps(resp, indent=2))
+        return 0 if resp.get("ok") else 1
+    except OSError as exc:
+        print(f"Daemon is not running at {settings.ipc_socket_path}: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_preferences(settings: Settings) -> int:
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        print("No Wayland/X11 display available for GTK4 Preferences Window.", file=sys.stderr)
+        return 1
+    system_python = shutil.which("python3", path="/usr/bin")
+    if not system_python:
+        print("System /usr/bin/python3 (with GTK4 + Libadwaita) not found.", file=sys.stderr)
+        return 1
+    script = Path(__file__).resolve().parent / "ui" / "preferences_window.py"
+    import subprocess
+
+    res = subprocess.run(
+        [system_python, str(script), str(settings.ipc_socket_path)],
+        check=False,
+    )
+    return int(res.returncode)
+
+
+def _cmd_audit(settings: Settings, args: argparse.Namespace) -> int:
+    audit_logger = AuditLogger(settings.audit_db_path)
+    limit = max(1, int(getattr(args, "limit", 50) or 50))
+    tool_name = getattr(args, "tool", None)
+    risk_tier = getattr(args, "tier", None)
+    outcome = getattr(args, "outcome", None)
+    entries = audit_logger.query(
+        limit=limit,
+        tool_name=tool_name,
+        risk_tier=risk_tier,
+        outcome=outcome,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps({"count": len(entries), "entries": entries}, indent=2))
+        return 0
+    if not entries:
+        print("No tool audit entries recorded.")
+        return 0
+    for entry in entries:
+        ts = datetime.fromtimestamp(entry["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+        print(
+            f"[{ts}] {entry['tool_name']}  tier={entry['risk_tier']}  "
+            f"outcome={entry['outcome']}  ({entry['duration_ms']}ms)  {entry['summary']}"
+        )
+    return 0
+
+
+def _cmd_usage(settings: Settings, args: argparse.Namespace) -> int:
+    tracker = UsageTracker(settings.usage_db_path)
+    days = max(1, int(getattr(args, "days", 30) or 30))
+    summary = tracker.get_summary(days=days)
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    today = summary["today"]
+    period = summary["period"]
+    print("=== Gemini Live API Usage Summary ===")
+    print(
+        f"Today:       {today['sessions']} session(s) · {today['minutes']:.2f} min · "
+        f"{today['total_tokens']:,} tokens "
+        f"(prompt={today['prompt_tokens']:,}, cached={today['cached_tokens']:,}, "
+        f"response={today['response_tokens']:,}, thoughts={today['thought_tokens']:,})"
+    )
+    print(
+        f"Last {days:>2}d:    {period['sessions']} session(s) · {period['minutes']:.2f} min · "
+        f"{period['total_tokens']:,} tokens "
+        f"(prompt={period['prompt_tokens']:,}, cached={period['cached_tokens']:,}, "
+        f"response={period['response_tokens']:,}, thoughts={period['thought_tokens']:,})"
+    )
+    recent = summary.get("recent_sessions", [])
+    if recent:
+        print("")
+        print("Recent sessions:")
+        for sess in recent[:10]:
+            ts = datetime.fromtimestamp(sess["started_at"]).strftime("%Y-%m-%d %H:%M")
+            print(
+                f"  {sess['id']}  [{ts}]  {sess['model']}  "
+                f"{sess['duration_seconds']:.1f}s  {sess['total_tokens']:,} tok"
+            )
+    return 0
+
+
 def cli(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1150,6 +1485,25 @@ def cli(argv: list[str] | None = None) -> int:
     run_p.add_argument("--no-ui", action="store_true", help="Disable GTK4 floating pill")
 
     sub.add_parser("trigger", help="Wake the daemon (or interrupt Gemini if currently speaking)")
+    ptt_p = sub.add_parser(
+        "ptt",
+        help="Push-to-Talk manual speech control (press, release, or toggle)",
+    )
+    ptt_p.add_argument(
+        "ptt_action",
+        choices=["press", "release", "toggle"],
+        help="Push-to-Talk action: press (start recording), release (send activity_end), or toggle",
+    )
+    sub.add_parser("preferences", help="Open the GTK4/Libadwaita Preferences Window")
+    audit_p = sub.add_parser("audit", help="Inspect the structured tool invocation audit log")
+    audit_p.add_argument("--limit", type=int, default=50, help="Maximum entries to show (default 50)")
+    audit_p.add_argument("--tool", default=None, help="Filter by exact tool name")
+    audit_p.add_argument("--tier", default=None, help="Filter by risk tier (READ, SAFE_MUTATE, CONFIRM_REQUIRED)")
+    audit_p.add_argument("--outcome", default=None, help="Filter by outcome (ok, error, confirmation_required, confirmed, cancelled)")
+    audit_p.add_argument("--json", action="store_true", help="Output audit entries as JSON")
+    usage_p = sub.add_parser("usage", help="Show Gemini Live session duration and token usage summary")
+    usage_p.add_argument("--days", type=int, default=30, help="Rolling summary window in days (default 30)")
+    usage_p.add_argument("--json", action="store_true", help="Output usage summary as JSON")
     cont_p = sub.add_parser("continue", help="Wake the daemon and continue the last conversation")
     cont_p.add_argument("--session", default=None, help="Optional specific session ID to continue")
     sub.add_parser(
@@ -1266,6 +1620,14 @@ def cli(argv: list[str] | None = None) -> int:
         return _cmd_reminders(settings, args)
     if command == "history":
         return _cmd_history(settings, args)
+    if command == "ptt":
+        return _cmd_ptt(settings, args.ptt_action)
+    if command == "preferences":
+        return _cmd_preferences(settings)
+    if command == "audit":
+        return _cmd_audit(settings, args)
+    if command == "usage":
+        return _cmd_usage(settings, args)
     if command == "continue":
         extra = {"session_id": args.session} if getattr(args, "session", None) else None
         try:
@@ -1349,6 +1711,8 @@ def cli(argv: list[str] | None = None) -> int:
             hist_store = TranscriptStore(
                 settings.history_db_path, max_sessions=settings.history_max_sessions
             )
+            audit_logger = AuditLogger(settings.audit_db_path)
+            usage_tracker = UsageTracker(settings.usage_db_path)
             audio_env = AudioEnvironmentController()
             effective_echo, _echo_reason = audio_env.resolve_echo_protection(
                 settings.echo_protection,
@@ -1367,6 +1731,8 @@ def cli(argv: list[str] | None = None) -> int:
                 transcript_store=hist_store,
                 frame_sender=_send_chat_frame,
                 screen_share_controller=_SessionScreenShareProxy(lambda: session_ref[0]),
+                audit_logger=audit_logger,
+                get_active_session=lambda: session_ref[0],
             )
             session = GeminiLiveSession(
                 settings,
@@ -1376,6 +1742,7 @@ def cli(argv: list[str] | None = None) -> int:
                 memory_store=mem_store,
                 transcript_store=hist_store,
                 echo_protection_override=effective_echo,
+                usage_tracker=usage_tracker,
             )
             session_ref[0] = session
             try:

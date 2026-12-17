@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from dotenv import load_dotenv
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ubuntu_gemini_app.config_store import load_preferences
+
+logger = logging.getLogger(__name__)
 
 
 def _default_ipc_socket() -> Path:
@@ -32,6 +36,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     # Gemini API
@@ -84,10 +89,27 @@ class Settings(BaseSettings):
         default=6.0, alias="DICTATION_SILENCE_TIMEOUT_SECONDS", ge=1.5, le=60.0
     )
 
-    # Wake word
+    # Wake word & activation mode
+    activation_mode: Literal["hybrid", "wake_word", "push_to_talk"] = Field(
+        default="hybrid", alias="ACTIVATION_MODE"
+    )
     wake_word_model: str = Field(default="hey_jarvis", alias="WAKE_WORD_MODEL")
     wake_word_threshold: float = Field(default=0.5, alias="WAKE_WORD_THRESHOLD", ge=0.05, le=0.99)
     wake_word_cooldown_seconds: float = Field(default=2.0, alias="WAKE_WORD_COOLDOWN_SECONDS")
+
+    # Persistent user preferences, tool audit log, and session usage meter
+    preferences_path: Path = Field(
+        default=Path("~/.config/ubuntu-gemini-app/preferences.toml"),
+        alias="PREFERENCES_PATH",
+    )
+    audit_db_path: Path = Field(
+        default=Path("~/.local/share/ubuntu-gemini-app/audit.db"),
+        alias="AUDIT_DB_PATH",
+    )
+    usage_db_path: Path = Field(
+        default=Path("~/.local/share/ubuntu-gemini-app/usage.db"),
+        alias="USAGE_DB_PATH",
+    )
 
     # Audio I/O & echo protection
     audio_backend: Literal["auto", "pipewire", "sounddevice"] = Field(
@@ -201,6 +223,9 @@ class Settings(BaseSettings):
         "memory_db_path",
         "history_db_path",
         "reminders_path",
+        "preferences_path",
+        "audit_db_path",
+        "usage_db_path",
         mode="before",
     )
     @classmethod
@@ -249,11 +274,45 @@ def _resolve_default_env_file() -> Path | None:
     return None
 
 
-def load_settings(env_file: str | Path | None = None) -> Settings:
-    """Load settings from .env (if present) and process environment."""
+def load_settings(
+    env_file: str | Path | None = None,
+    *,
+    preferences_path: str | Path | None = None,
+) -> Settings:
+    """Load settings with precedence: defaults < .env < preferences.toml < process env vars."""
     target = Path(env_file) if env_file is not None else _resolve_default_env_file()
-    if target is not None and target.is_file():
-        load_dotenv(target, override=False)
-        return Settings(_env_file=target)
-    load_dotenv(override=False)
-    return Settings()
+    effective_env_file = target if (target is not None and target.is_file()) else None
+
+    base = Settings(_env_file=effective_env_file)
+    prefs_file = (
+        Path(preferences_path).expanduser()
+        if preferences_path is not None
+        else base.preferences_path
+    )
+    prefs = load_preferences(prefs_file)
+
+    override_kwargs: dict[str, Any] = {}
+    if preferences_path is not None:
+        override_kwargs["PREFERENCES_PATH"] = prefs_file
+
+    for key, value in prefs.items():
+        field_info = Settings.model_fields.get(key)
+        if field_info is None:
+            continue
+        alias = field_info.alias or key
+        if alias in os.environ or key in os.environ or key.upper() in os.environ:
+            continue
+        override_kwargs[alias] = value
+
+    if not override_kwargs:
+        return base
+
+    try:
+        return Settings(_env_file=effective_env_file, **override_kwargs)
+    except ValidationError as exc:
+        logger.warning(
+            "Ignoring invalid preferences in %s: %s",
+            prefs_file,
+            exc,
+        )
+        return base

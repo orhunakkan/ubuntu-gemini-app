@@ -8,6 +8,7 @@ import logging
 import re
 import time
 from typing import Any, Awaitable, Callable, Protocol
+import uuid
 
 from google import genai
 from google.genai import types
@@ -69,6 +70,9 @@ class GeminiLiveSession:
         routine_manager: Any | None = None,
         prior_turns: list[dict[str, Any]] | None = None,
         echo_protection_override: str | None = None,
+        manual_vad: bool = False,
+        ptt_holding: bool = False,
+        usage_tracker: Any | None = None,
     ) -> None:
         self.settings = settings
         self.registry = registry
@@ -79,20 +83,22 @@ class GeminiLiveSession:
         self._memory_store = memory_store
         self._transcript_store = transcript_store
         self._routine_manager = routine_manager
+        self._usage_tracker = usage_tracker
         self._prior_turns: list[dict[str, Any]] = list(prior_turns or [])
         self._prior_turns_injected = False
         self._history_session_id: str | None = None
         self._turn_user_recorded = False
         self._turn_model_recorded = False
-        self._echo_protection = (
-            echo_protection_override
-            if echo_protection_override is not None
-            else settings.echo_protection
-        )
+        self._echo_protection_override = echo_protection_override
+        self._initial_settings_echo = settings.echo_protection
+        self.manual_vad = bool(manual_vad)
+        self._ptt_holding: bool = bool(ptt_holding)
 
         self._active = False
         self._stop_event = asyncio.Event()
         self._interrupt_event = asyncio.Event()
+        self._reconnect_event = asyncio.Event()
+        self._reconnect_after_turn = False
         self._last_activity = self._clock()
         self._resumption_handle: str | None = None
         self._in_flight_tools: dict[str, asyncio.Task[None]] = {}
@@ -104,6 +110,13 @@ class GeminiLiveSession:
         self._live_session: Any | None = None
         self._screen_share_task: asyncio.Task[None] | None = None
         self._screen_sharing = False
+
+        # Per-session usage counters populated from LiveServerMessage.usage_metadata
+        self._usage_prompt_tokens = 0
+        self._usage_cached_tokens = 0
+        self._usage_response_tokens = 0
+        self._usage_thought_tokens = 0
+        self._usage_total_tokens = 0
 
         # Ensure end_voice_session tool is always registered
         if self.registry.get("end_voice_session") is None:
@@ -140,6 +153,57 @@ class GeminiLiveSession:
     @property
     def is_screen_sharing(self) -> bool:
         return self._screen_sharing
+
+    @property
+    def is_ptt_holding(self) -> bool:
+        return self._ptt_holding
+
+    def _effective_echo_protection(self) -> str:
+        if self.settings.echo_protection != self._initial_settings_echo:
+            return self.settings.echo_protection
+        if self._echo_protection_override is not None:
+            return self._echo_protection_override
+        return self.settings.echo_protection
+
+    def set_echo_protection(self, mode: str) -> None:
+        """Immediately apply a runtime echo protection mode change to this session."""
+        self._echo_protection_override = mode
+        self._initial_settings_echo = mode
+        self.settings.echo_protection = mode  # type: ignore[assignment]
+
+    def request_reconnect(self, *, after_turn: bool = True) -> None:
+        """Request a clean WebSocket reconnect (e.g. after switching voice or thinking level)."""
+        if after_turn and (self._model_speaking_turn or self._in_flight_tools):
+            self._reconnect_after_turn = True
+            return
+        self._reconnect_after_turn = False
+        self._reconnect_event.set()
+
+    async def ptt_press(self) -> bool:
+        """Begin Push-to-Talk manual speech activity window."""
+        self._touch()
+        if self.audio is not None:
+            await self.audio.flush_playback()
+        self._ptt_holding = True
+        if self._live_session is not None:
+            await self._live_session.send_realtime_input(
+                activity_start=types.ActivityStart()
+            )
+        self._emit_status(AgentState.LISTENING, "Push-to-Talk: recording...")
+        return True
+
+    async def ptt_release(self) -> bool:
+        """End Push-to-Talk manual speech activity window so Gemini responds."""
+        if not self._ptt_holding:
+            return False
+        self._touch()
+        self._ptt_holding = False
+        if self._live_session is not None:
+            await self._live_session.send_realtime_input(
+                activity_end=types.ActivityEnd()
+            )
+        self._emit_status(AgentState.THINKING, "Processing...")
+        return True
 
     def build_live_config(self) -> types.LiveConnectConfig:
         """Build a current google-genai >= 3.2.0 LiveConnectConfig for gemini-4-live."""
@@ -212,7 +276,13 @@ class GeminiLiveSession:
         if self.settings.enable_proactive_video:
             kwargs["proactivity"] = types.ProactivityConfig(proactive_video=True)
 
-        if self._echo_protection != "off":
+        if self.manual_vad:
+            kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    disabled=True
+                )
+            )
+        elif self._effective_echo_protection() != "off":
             kwargs["realtime_input_config"] = types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
@@ -412,12 +482,21 @@ class GeminiLiveSession:
 
         self._active = True
         self._stop_event.clear()
+        self._reconnect_event.clear()
+        self._reconnect_after_turn = False
         self._goodbye_requested = False
         self._last_user_transcript = ""
         self._last_model_transcript = ""
         self._turn_user_recorded = False
         self._turn_model_recorded = False
         self._prior_turns_injected = False
+        self._usage_prompt_tokens = 0
+        self._usage_cached_tokens = 0
+        self._usage_response_tokens = 0
+        self._usage_thought_tokens = 0
+        self._usage_total_tokens = 0
+        started_mono = self._clock()
+        started_wall = time.time()
         self._touch()
 
         if self._transcript_store is not None:
@@ -426,13 +505,19 @@ class GeminiLiveSession:
             except Exception as exc:
                 logger.warning("Failed starting transcript history session: %s", exc)
                 self._history_session_id = None
+        usage_session_id = self._history_session_id or uuid.uuid4().hex[:16]
 
         if play_chimes and self.audio is not None:
             await self.audio.write_audio(
                 synthesize_chime(ChimeKind.WAKE, self.settings.output_sample_rate)
             )
 
-        self._emit_status(AgentState.LISTENING, "Connected to Gemini Live")
+        initial_detail = (
+            "Push-to-Talk: recording..."
+            if (self.manual_vad and self._ptt_holding)
+            else ("Push-to-Talk ready" if self.manual_vad else "Connected to Gemini Live")
+        )
+        self._emit_status(AgentState.LISTENING, initial_detail)
 
         try:
             while self._active and not self._stop_event.is_set():
@@ -457,6 +542,24 @@ class GeminiLiveSession:
             self._active = False
             self._flush_user_turn()
             self._flush_model_turn()
+            if self._usage_tracker is not None:
+                try:
+                    ended_wall = time.time()
+                    duration_seconds = max(0.0, float(self._clock() - started_mono))
+                    self._usage_tracker.record_session(
+                        session_id=usage_session_id,
+                        model=self.settings.gemini_live_model,
+                        started_at=started_wall,
+                        ended_at=ended_wall,
+                        duration_seconds=duration_seconds,
+                        prompt_tokens=self._usage_prompt_tokens,
+                        cached_tokens=self._usage_cached_tokens,
+                        response_tokens=self._usage_response_tokens,
+                        thought_tokens=self._usage_thought_tokens,
+                        total_tokens=self._usage_total_tokens,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed recording Live session usage: %s", exc)
             if self._transcript_store is not None and self._history_session_id is not None:
                 try:
                     self._transcript_store.end_session(self._history_session_id)
@@ -508,6 +611,12 @@ class GeminiLiveSession:
                     self._prior_turns_injected = True
                 if on_connected is not None:
                     await on_connected(self)
+                if self.manual_vad and self._ptt_holding:
+                    await session.send_realtime_input(
+                        activity_start=types.ActivityStart()
+                    )
+                    self._touch()
+                    self._emit_status(AgentState.LISTENING, "Push-to-Talk: recording...")
                 if initial_text:
                     self._touch()
                     self._last_user_transcript = initial_text
@@ -526,7 +635,8 @@ class GeminiLiveSession:
                     tasks.append(mic_task)
 
                 stop_waiter = asyncio.create_task(self._stop_event.wait())
-                tasks.append(stop_waiter)
+                reconnect_waiter = asyncio.create_task(self._reconnect_event.wait())
+                tasks.extend([stop_waiter, reconnect_waiter])
 
                 try:
                     done, pending = await asyncio.wait(
@@ -537,6 +647,9 @@ class GeminiLiveSession:
                         if exc is not None:
                             raise exc
                         reconnect_requested = bool(receiver_task.result())
+                    elif reconnect_waiter in done and not reconnect_waiter.cancelled():
+                        self._reconnect_event.clear()
+                        reconnect_requested = True
                 finally:
                     await self.stop_screen_share()
                     for task in tasks:
@@ -546,7 +659,14 @@ class GeminiLiveSession:
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await task
                     with contextlib.suppress(Exception):
-                        await session.send_realtime_input(audio_stream_end=True)
+                        if self.manual_vad:
+                            if self._ptt_holding:
+                                self._ptt_holding = False
+                                await session.send_realtime_input(
+                                    activity_end=types.ActivityEnd()
+                                )
+                        else:
+                            await session.send_realtime_input(audio_stream_end=True)
             finally:
                 self._live_session = None
 
@@ -555,9 +675,6 @@ class GeminiLiveSession:
     async def _mic_send_loop(self, session: Any) -> None:
         assert self.audio is not None
         mime = f"audio/pcm;rate={self.settings.input_sample_rate}"
-        mode = self._echo_protection
-        rms_threshold = float(self.settings.barge_in_rms_threshold)
-        tail = self.settings.playback_echo_tail_seconds
         consecutive_loud = 0
         pending_loud_frame: bytes | None = None
         barge_in_open = False
@@ -568,6 +685,13 @@ class GeminiLiveSession:
             if self.audio.muted:
                 await asyncio.sleep(0.05)
                 continue
+            if self.manual_vad and not self._ptt_holding:
+                await asyncio.sleep(0.02)
+                continue
+
+            mode = self._effective_echo_protection()
+            rms_threshold = float(self.settings.barge_in_rms_threshold)
+            tail = self.settings.playback_echo_tail_seconds
 
             if self._interrupt_event.is_set():
                 self._interrupt_event.clear()
@@ -611,12 +735,30 @@ class GeminiLiveSession:
                 audio=types.Blob(data=out_frame, mime_type=mime)
             )
 
+    def _accumulate_usage(self, usage: Any) -> None:
+        prompt_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+        cached_tok = int(getattr(usage, "cached_content_token_count", 0) or 0)
+        response_tok = int(getattr(usage, "response_token_count", 0) or 0)
+        thought_tok = int(getattr(usage, "thoughts_token_count", 0) or 0)
+        total_tok = int(getattr(usage, "total_token_count", 0) or 0)
+        self._usage_prompt_tokens += prompt_tok
+        self._usage_cached_tokens += cached_tok
+        self._usage_response_tokens += response_tok
+        self._usage_thought_tokens += thought_tok
+        self._usage_total_tokens += (
+            total_tok if total_tok > 0 else (prompt_tok + response_tok + thought_tok)
+        )
+
     async def _receive_loop(self, session: Any) -> bool:
         """Receive server messages across turns. Returns True if GoAway triggered."""
         while self._active and not self._stop_event.is_set():
             async for message in session.receive():
                 if not self._active or self._stop_event.is_set():
                     return False
+
+                usage = getattr(message, "usage_metadata", None)
+                if usage is not None:
+                    self._accumulate_usage(usage)
 
                 if getattr(message, "go_away", None):
                     logger.info(
@@ -739,6 +881,11 @@ class GeminiLiveSession:
                 await asyncio.sleep(0.35)
                 self.request_stop()
                 return
+            if self._reconnect_after_turn and not self._in_flight_tools:
+                self._reconnect_after_turn = False
+                await asyncio.sleep(0.35)
+                self._reconnect_event.set()
+                return
             if self._in_flight_tools:
                 self._emit_status(AgentState.THINKING, "Running tool...")
             elif self.registry.safety_gate.list_pending():
@@ -815,7 +962,11 @@ class GeminiLiveSession:
         while self._active and not self._stop_event.is_set():
             await asyncio.sleep(0.25)
             is_playing_fn = getattr(self.audio, "is_playing_output", None) if self.audio else None
-            if self._in_flight_tools or (callable(is_playing_fn) and is_playing_fn(0.5)):
+            if (
+                self._in_flight_tools
+                or (self.manual_vad and self._ptt_holding)
+                or (callable(is_playing_fn) and is_playing_fn(0.5))
+            ):
                 self._touch()
                 continue
             elapsed = self._clock() - self._last_activity
