@@ -41,8 +41,8 @@ Every tool declares a risk tier enforced by `SafetyGate` (`src/ubuntu_gemini_app
 | Tier | Behavior | Examples |
 | :--- | :--- | :--- |
 | `READ` | Runs immediately | Check volume, search files/emails, list calendar events, read-only shell commands (`ls`, `df`, `git status`) |
-| `SAFE_MUTATE` | Runs immediately | Open an app, adjust volume, toggle dark mode, create a Gmail draft, add a solo calendar event or task |
-| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `gmail_send`, `gmail_send_draft`, `delete_file`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, `close_app`, `close_all_apps`, `browser_close_tab`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
+| `SAFE_MUTATE` | Runs immediately | Open or close apps/tabs (`open_app`, `close_app`, `close_all_apps`, `browser_close_tab`), adjust volume, toggle dark mode, create a Gmail draft, add a solo calendar event or task |
+| `CONFIRM_REQUIRED` | Pauses and stages a short-lived token (60 s TTL), displays the exact action on the status pill, and requires explicit verbal confirmation (*"yes"*) before executing | `gmail_send`, `gmail_send_draft`, `delete_file`, `calendar_delete_event`, calendar invites with attendees, `docs_replace_all`, mutating/piped shell commands, high-impact browser clicks (`send`/`submit`/`purchase`/`delete`), browser `submit`/`evaluate` |
 
 ## Requirements
 
@@ -171,5 +171,5 @@ uv run pytest -v
 
 - Never commit `.env` or OAuth JSON/token files (all are excluded in [`.gitignore`](.gitignore)).
 - Local file tools strictly resolve symlinks and reject any path outside `ALLOWED_DIRS`.
-- The Chrome Extension Bridge communicates strictly via Chrome Native Messaging (authenticated by extension ID) and a user-only `0600` Unix domain socket in `$XDG_RUNTIME_DIR` — no TCP port is opened, password input values are never read, and high-impact clicks/submissions/tab closures require spoken confirmation.
+- The Chrome Extension Bridge communicates strictly via Chrome Native Messaging (authenticated by extension ID) and a user-only `0600` Unix domain socket in `$XDG_RUNTIME_DIR` — no TCP port is opened, password input values are never read, and high-impact clicks/submissions/JS evaluations require spoken confirmation.
 - Google OAuth refresh tokens are stored in GNOME Keyring (Secret Service) with a `0600` fallback file.

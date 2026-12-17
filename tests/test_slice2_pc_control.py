@@ -169,28 +169,18 @@ async def test_list_running_close_app_and_close_all_apps_safety_gated(tmp_path: 
         "Colab": [400],
     }
 
-    # close_app MUST ask confirmation once before closing
-    staged = await reg.dispatch("close_app", {"name": "Google Colab"})
-    assert staged["status"] == "confirmation_required"
-    assert "saved" in staged["summary"].lower()
-    assert terminated == []
-
-    # After verbal confirmation, closes ONLY Colab PID 400 (NOT main Chrome 300!)
-    confirmed = await reg.dispatch("confirm_pending_action", {"token": staged["token"]})
-    assert confirmed["status"] == "executed"
-    assert confirmed["result"]["closed_pids"] == [400]
+    # close_app executes immediately without confirmation and closes ONLY Colab PID 400 (NOT main Chrome 300!)
+    closed = await reg.dispatch("close_app", {"name": "Google Colab"})
+    assert closed["status"] == "closed"
+    assert closed["closed_pids"] == [400]
     assert terminated == [400]
 
-    # close_all_apps MUST ask confirmation once and respect `exclude`
+    # close_all_apps executes immediately and respects `exclude` + protected processes
     terminated.clear()
-    staged_all = await reg.dispatch("close_all_apps", {"exclude": ["Google Chrome"]})
-    assert staged_all["status"] == "confirmation_required"
-    assert terminated == []
-
-    confirmed_all = await reg.dispatch("confirm_pending_action", {"token": staged_all["token"]})
-    assert confirmed_all["status"] == "executed"
+    closed_all = await reg.dispatch("close_all_apps", {"exclude": ["Google Chrome"]})
+    assert closed_all["status"] == "closed"
     assert set(terminated) == {200, 400}  # Chrome 300 excluded, protected PIDs 100-102 untouched!
-    assert "Google Chrome" in confirmed_all["result"]["skipped_apps"]
+    assert "Google Chrome" in closed_all["skipped_apps"]
 
 
 # ---------------------------------------------------------------------------

@@ -827,7 +827,7 @@ class BrowserControlPlugin(ToolPlugin):
                 name="browser_close_tab",
                 description=(
                     "Close a specific Chrome tab or shared-profile web-to-app window by tab_id "
-                    "without closing the rest of Chrome. Always requires verbal confirmation first."
+                    "immediately without closing the rest of Chrome."
                 ),
                 parameters={
                     "type": "object",
@@ -837,9 +837,6 @@ class BrowserControlPlugin(ToolPlugin):
                     "required": ["tab_id"],
                 },
                 handler=c.browser_close_tab,
-                risk_tier=RiskTier.CONFIRM_REQUIRED,
-                summary_builder=lambda a: (
-                    f"Close browser tab/window {a.get('tab_id')} — confirm any work is saved"
-                ),
+                risk_tier=RiskTier.SAFE_MUTATE,
             ),
         ]

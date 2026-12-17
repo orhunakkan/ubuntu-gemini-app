@@ -434,17 +434,11 @@ async def test_extension_bridge_tools_tab_reuse_spa_payloads_and_safety_gate() -
         assert staged["status"] == "confirmation_required"
         await reg.dispatch("cancel_pending_action", {"token": staged["token"]})
 
-    # 8. browser_close_tab ALWAYS requires confirmation and asks about saved work
-    close_staged = await reg.dispatch("browser_close_tab", {"tab_id": 102})
-    assert close_staged["status"] == "confirmation_required"
-    assert "saved" in close_staged["summary"].lower()
-    assert not any(m == "close_tab" for m, _ in bridge.calls)
-
-    # Confirming executes close_tab exactly once
-    closed = await reg.dispatch("confirm_pending_action", {"token": close_staged["token"]})
-    assert closed["status"] == "executed"
-    assert closed["result"]["status"] == "closed"
-    assert closed["result"]["tab_id"] == 102
+    # 8. browser_close_tab closes the tab/WebToApp window immediately without confirmation
+    closed = await reg.dispatch("browser_close_tab", {"tab_id": 102})
+    assert closed["status"] == "closed"
+    assert closed["tab_id"] == 102
+    assert ("close_tab", {"tab_id": 102}) in bridge.calls
 
 
 async def test_hybrid_controller_auto_never_spawns_isolated_cdp_when_disconnected() -> None:

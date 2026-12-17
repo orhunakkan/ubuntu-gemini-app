@@ -582,8 +582,8 @@ class AppLauncherPlugin(ToolPlugin):
             ToolDefinition(
                 name="close_app",
                 description=(
-                    "Gracefully close a running desktop application or isolated WebToApp window by name. "
-                    "Requires one-time confirmation so the user can check if their work is saved."
+                    "Gracefully close a running desktop application or isolated WebToApp window by name "
+                    "immediately without asking for confirmation."
                 ),
                 parameters={
                     "type": "object",
@@ -596,17 +596,13 @@ class AppLauncherPlugin(ToolPlugin):
                     "required": ["name"],
                 },
                 handler=self._close_app,
-                risk_tier=RiskTier.CONFIRM_REQUIRED,
-                summary_builder=lambda a: (
-                    f"Close '{a.get('name')}' (confirm your work is saved)"
-                ),
+                risk_tier=RiskTier.SAFE_MUTATE,
             ),
             ToolDefinition(
                 name="close_all_apps",
                 description=(
-                    "Gracefully close all open desktop applications (never closes GNOME Shell, "
-                    "system services, or this voice agent). Requires one-time confirmation so the "
-                    "user can check if their work is saved."
+                    "Gracefully close all open desktop applications immediately (never closes GNOME Shell, "
+                    "system services, or this voice agent)."
                 ),
                 parameters={
                     "type": "object",
@@ -619,16 +615,7 @@ class AppLauncherPlugin(ToolPlugin):
                     },
                 },
                 handler=self._close_all_apps,
-                risk_tier=RiskTier.CONFIRM_REQUIRED,
-                summary_builder=lambda a: (
-                    "Close all open desktop applications"
-                    + (
-                        f" except {', '.join(a['exclude'])}"
-                        if a.get("exclude")
-                        else ""
-                    )
-                    + " (confirm your work is saved)"
-                ),
+                risk_tier=RiskTier.SAFE_MUTATE,
             ),
         ]
 
