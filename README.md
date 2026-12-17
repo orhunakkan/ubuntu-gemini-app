@@ -113,13 +113,30 @@ Operate directly inside your signed-in Google Chrome tabs and shared-profile `we
    ```bash
    ubuntu-gemini-app browser-status --tabs
    ```
-   *(Note: `chrome-extension/manifest.json` includes a public-only RSA key so Chrome assigns a deterministic unpacked extension ID `kdafaigknfjaflocfmlmebifjgggmmbk` with no private key stored anywhere. You can also pass `--extension-id <id>` to `./scripts/install.sh` or `install-chrome-bridge` if you use a custom ID.)*
+   *(Note: `chrome-extension/manifest.json` includes a public-only RSA key so Chrome assigns a deterministic unpacked extension ID `kdafaigknfjaflocfmlmebifjgggmmbk` with no private key stored anywhere. You can also pass `--extension-id <id>` to `./scripts/install.sh` or `install-chrome-bridge` if you use a custom ID. After pulling repository updates to `chrome-extension/`, click **Reload** on the extension in `chrome://extensions`—or restart Chrome / reboot—so Chrome picks up new bridge methods such as `capture_tab`.)*
 
 ### GNOME Wayland Window & Workspace Control (`window-calls`)
 Full window listing, focusing, minimizing, and moving across workspaces on GNOME Wayland uses the lightweight [Window Calls](https://extensions.gnome.org/extension/4724/window-calls/) GNOME Shell extension (`window-calls@domandoman.xyz`), with automatic fallback to `wmctrl` on X11 sessions and graceful degradation if unavailable. Check status and print setup steps anytime with:
 ```bash
 uv run ubuntu-gemini-app setup-window-control
 ```
+To install and enable it directly from the terminal (works on GNOME Shell 40–51, no `sudo` required):
+```bash
+SHELL_VER="$(gnome-shell --version | awk '{print int($3)}')"
+DL_PATH="$(curl -fsSL "https://extensions.gnome.org/extension-info/?uuid=window-calls@domandoman.xyz&shell_version=${SHELL_VER}" \
+  | python3 -c 'import sys, json; print(json.load(sys.stdin)["download_url"])')"
+curl -fsSL "https://extensions.gnome.org${DL_PATH}" -o /tmp/window-calls.zip
+gnome-extensions install --force /tmp/window-calls.zip && rm -f /tmp/window-calls.zip
+gnome-extensions enable window-calls@domandoman.xyz 2>/dev/null || python3 -c '
+import ast, subprocess
+raw = subprocess.check_output(["gsettings", "get", "org.gnome.shell", "enabled-extensions"], text=True).strip()
+exts = [] if raw.startswith("@as") else list(ast.literal_eval(raw))
+if "window-calls@domandoman.xyz" not in exts:
+    exts.append("window-calls@domandoman.xyz")
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", str(exts)], check=True)
+'
+```
+*(On GNOME Wayland, GNOME Shell scans newly installed extensions at session start—log out and back in, or reboot, to activate `window-calls`, then verify with `ubuntu-gemini-app setup-window-control`. Once enabled, it persists across reboots.)*
 
 ### GNOME Global Keyboard Shortcuts
 Run:
@@ -127,10 +144,42 @@ Run:
 uv run ubuntu-gemini-app setup-hotkey
 ```
 In *Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts*, add:
-- **Talk / Interrupt (`Super+G` or `Super+Space`):** `uv run --project <repo> ubuntu-gemini-app trigger`
-- **Push-to-Talk Toggle (`Super+Shift+Space`):** `uv run --project <repo> ubuntu-gemini-app ptt toggle`
-- **Voice Dictation — Polish & Paste (`Super+Shift+D`):** `uv run --project <repo> ubuntu-gemini-app dictate`
-- **Continue Last Chat (optional):** `uv run --project <repo> ubuntu-gemini-app continue`
+- **Talk / Interrupt (`Super+G` or `Super+Space`):** `~/.local/bin/ubuntu-gemini-app trigger` *(or `uv run --project <repo> ubuntu-gemini-app trigger`)*
+- **Push-to-Talk Toggle (`Super+Shift+Space`):** `~/.local/bin/ubuntu-gemini-app ptt toggle`
+- **Voice Dictation — Polish & Paste (`Super+Shift+D`):** `~/.local/bin/ubuntu-gemini-app dictate`
+- **Continue Last Chat (`Super+Shift+C`, optional):** `~/.local/bin/ubuntu-gemini-app continue`
+
+Or bind all four shortcuts at once from the terminal (after running `./scripts/install.sh` so `~/.local/bin/ubuntu-gemini-app` exists; appends safely to any existing custom shortcuts and takes effect immediately):
+```bash
+python3 - <<'PY'
+import ast, os, subprocess
+bin_path = os.path.expanduser("~/.local/bin/ubuntu-gemini-app")
+base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+schema = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
+shortcuts = [
+    ("gemini-trigger", "Gemini Voice: Talk / Interrupt", f"{bin_path} trigger", "<Super>g"),
+    ("gemini-ptt", "Gemini Voice: Push-to-Talk Toggle", f"{bin_path} ptt toggle", "<Super><Shift>space"),
+    ("gemini-dictate", "Gemini Voice: Voice Dictation", f"{bin_path} dictate", "<Super><Shift>d"),
+    ("gemini-continue", "Gemini Voice: Continue Last Chat", f"{bin_path} continue", "<Super><Shift>c"),
+]
+raw = subprocess.check_output(
+    ["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"],
+    text=True,
+).strip()
+existing = [] if raw.startswith("@as") else list(ast.literal_eval(raw))
+for slug, name, cmd, binding in shortcuts:
+    path = f"{base}/{slug}/"
+    if path not in existing:
+        existing.append(path)
+    subprocess.run(["gsettings", "set", f"{schema}:{path}", "name", name], check=True)
+    subprocess.run(["gsettings", "set", f"{schema}:{path}", "command", cmd], check=True)
+    subprocess.run(["gsettings", "set", f"{schema}:{path}", "binding", binding], check=True)
+subprocess.run(
+    ["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", str(existing)],
+    check=True,
+)
+PY
+```
 
 > **Push-to-Talk modes:** GNOME Custom Shortcuts fire on key-press only, so bind `ubuntu-gemini-app ptt toggle` (first press starts recording via Gemini Live `activity_start`, second press sends `activity_end` and lets Gemini answer). For true hold-to-talk, use the `PTT` button on the GTK4 pill (`UI_MODE=pill`) or bind key-down / key-up in `keyd` / `xremap` to `ubuntu-gemini-app ptt press` and `ubuntu-gemini-app ptt release`. Set `ACTIVATION_MODE=push_to_talk` in Preferences (or `.env`) to disable local wake-word scanning completely.
 
